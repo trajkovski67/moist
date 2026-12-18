@@ -3,7 +3,7 @@ module moist_math_grid_3d_factory
    use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
    use mctc_env, only: wp, error_type, fatal_error
    use mctc_io_utils, only: to_lower
-   use moist_model_parameters, only: moist_model_parameters_type, print_hidden
+   use moist_model_parameters, only: moist_model_parameters_type, print_hidden, reading_input
    use moist_math_grid_3d_base, only: moist_math_grid_3d_type
    use moist_math_grid_3d_cartesian, only: moist_math_grid_3d_cartesian_type, new_cartesian_point_grid
    use moist_math_grid_3d_molecular, only: moist_math_grid_3d_molecular_type, new_molecular_point_grid, &
@@ -12,10 +12,20 @@ module moist_math_grid_3d_factory
    use moist_math_grid_3d_kernel_ssf, only: default_ssf_a
    use moist_math_grid_3d_kernel_pvoronoi, only: default_power_width
    use moist_math_grid_atomic_recipe, only: moist_math_grid_atomic_recipe_type, default_molecular_recipe, &
-      & moist_math_grid_atomic_shell_constant_type, new_constant_shell_policy
+      & moist_math_grid_atomic_shell_type, &
+      & moist_math_grid_atomic_shell_constant_type, new_constant_shell_policy, &
+      & moist_math_grid_atomic_shell_sector_type, new_sector_shell_policy, &
+      & moist_math_grid_atomic_shell_arc_type, new_arc_shell_policy
+   use moist_math_grid_radial_rule, only: moist_math_grid_radial_rule_type, &
+      & moist_math_grid_radial_rule_midpoint_type, new_midpoint_rule, &
+      & moist_math_grid_radial_rule_chebyshev2_type, new_chebyshev2_rule, &
+      & moist_math_grid_radial_rule_gauss_legendre_type, new_gauss_legendre_rule
    use moist_math_grid_radial_mapping, only: moist_math_grid_radial_mapping_type, &
       & moist_math_grid_radial_mapping_handymod_type, new_handymod_mapping, &
-      & moist_math_grid_radial_mapping_linear_type, new_linear_mapping
+      & moist_math_grid_radial_mapping_linear_type, new_linear_mapping, &
+      & moist_math_grid_radial_mapping_becke_type, new_becke_mapping, &
+      & moist_math_grid_radial_mapping_knowles_type, new_knowles_mapping, &
+      & moist_math_grid_radial_mapping_stretched_type, new_stretched_mapping
    implicit none(type, external)
    private
    public :: rism_grid_parameters_type, new_spatial_grid
@@ -27,8 +37,23 @@ module moist_math_grid_3d_factory
    integer, parameter :: grid_kind_unknown = 0, grid_kind_radial = 1, grid_kind_cartesian = 2, &
       & grid_kind_molecular = 3
 
+   !> Molecular radial quadrature rules, resolved by radial_rule_id
+   integer, parameter :: radial_rule_unknown = 0, radial_rule_midpoint = 1, &
+      & radial_rule_chebyshev2 = 2, radial_rule_gauss_legendre = 3
+
    !> Molecular radial mappings, resolved from the case-insensitive name by radial_mapping_id
-   integer, parameter :: radial_mapping_unknown = 0, radial_mapping_handymod = 1, radial_mapping_linear = 2
+   integer, parameter :: radial_mapping_unknown = 0, radial_mapping_handymod = 1, &
+      & radial_mapping_linear = 2, radial_mapping_becke = 3, radial_mapping_knowles = 4, &
+      & radial_mapping_stretched = 5
+
+   !> Molecular angular shell policies, resolved by angular_policy_id
+   integer, parameter :: angular_policy_unknown = 0, angular_policy_constant = 1, &
+      & angular_policy_arc = 2, angular_policy_sector = 3
+
+   !> Default four-zone radial band edges for the arc angular shell policy (bohr)
+   real(wp), parameter :: default_arc_edges(3) = [1.2_wp, 6.0_wp, 12.0_wp]
+   !> Default target arc spacings across the four radial bands (bohr)
+   real(wp), parameter :: default_arc_spacing(4) = [0.50_wp, 0.36_wp, 0.70_wp, 1.45_wp]
 
    !> Uniform radial UV grid settings
    type, extends(moist_model_parameters_type) :: rism_radial_grid_parameters_type
@@ -60,10 +85,28 @@ module moist_math_grid_3d_factory
    type, extends(moist_model_parameters_type) :: rism_molecular_radial_parameters_type
       !> Radial shell count, at least one
       integer :: npts = 50
-      !> Mapping of the midpoint nodes onto [0, rmax]: handymod or linear
+      !> Base quadrature rule on [-1, 1]: midpoint, chebyshev2 or gauss_legendre
+      character(len=16) :: rule = "midpoint"
+      !> Radial mapping: stretched, handymod, linear, becke or knowles
       character(len=16) :: mapping = "handymod"
-      !> Outer radius, bohr, and positive HandyMod exponent
-      real(wp) :: rmax = 10.0_wp, handymod_exponent = 2.0_wp
+      !> Outer radius (bohr): upper bound for finite maps, rcut_upper for unbounded maps
+      real(wp) :: rmax = 10.0_wp
+      !> Positive HandyMod exponent
+      real(wp) :: handymod_exponent = 2.0_wp
+      !> Optional fixed Becke radial scale (bohr); overrides becke_radius_factor when set
+      real(wp), allocatable :: becke_scale
+      !> Element-scaled Becke covalent-radius multiplier (used when becke_scale is absent)
+      real(wp) :: becke_radius_factor = 0.5_wp
+      !> Knowles exponent k > 0 (k = 3 gives Mura-Knowles)
+      real(wp) :: knowles_k = 1.5_wp
+      !> Knowles radial scale (bohr)
+      real(wp) :: knowles_scale = 12.0_wp
+      !> Smooth two-zone stretched map: outer-to-inner spacing ratio (> 0)
+      real(wp) :: stretched_ratio = 2.5_wp
+      !> Smooth two-zone stretched map: normalized transition point in (0, 1)
+      real(wp) :: stretched_transition = 0.55_wp
+      !> Smooth two-zone stretched map: dimensionless transition width (> 0)
+      real(wp) :: stretched_width = 0.12_wp
    contains
       procedure :: init_defaults => molecular_radial_defaults
       procedure :: register_entries => molecular_radial_entries
@@ -72,10 +115,23 @@ module moist_math_grid_3d_factory
 
    !> Angular quadrature on each molecular radial shell
    type, extends(moist_model_parameters_type) :: rism_molecular_angular_parameters_type
-      !> Minimum angular exactness degree, nonnegative
+      !> Shell policy: arc, constant or sector
+      character(len=16) :: policy = "constant"
+      !> Minimum angular exactness degree for constant policy, nonnegative
       integer :: degree = 35
+      !> Ascending radial band edges (bohr) for arc or sector policies; optional/empty for one band
+      real(wp), allocatable :: edges(:)
+      !> Target arc spacing per band (bohr) for arc policy, length size(edges) + 1
+      real(wp), allocatable :: spacing(:)
+      !> Exactness degree per sector for sector policy, length size(edges) + 1
+      integer, allocatable :: degrees(:)
+      !> Hard per-shell point floor; 0 keeps the policy default (110 for arc, 0 otherwise)
+      integer :: min_points = 0
+      !> Hard per-shell point cap; 0 keeps the policy default (5810 for arc, unlimited otherwise)
+      integer :: max_points = 0
    contains
       procedure :: init_defaults => molecular_angular_defaults
+      procedure :: set_policy => molecular_angular_set_policy
       procedure :: register_entries => molecular_angular_entries
       procedure :: validate => molecular_angular_validate
    end type rism_molecular_angular_parameters_type
@@ -148,11 +204,22 @@ contains
       type(moist_math_grid_3d_cartesian_type), allocatable :: cartesian
       type(moist_math_grid_3d_molecular_type), allocatable :: molecular
       type(moist_math_grid_atomic_recipe_type) :: recipe
+      class(moist_math_grid_radial_rule_type), allocatable :: rule
+      type(moist_math_grid_radial_rule_midpoint_type) :: midpoint
+      type(moist_math_grid_radial_rule_chebyshev2_type) :: chebyshev2
+      type(moist_math_grid_radial_rule_gauss_legendre_type) :: gauss_legendre
       class(moist_math_grid_radial_mapping_type), allocatable :: mapping
       type(moist_math_grid_radial_mapping_handymod_type) :: handymod
       type(moist_math_grid_radial_mapping_linear_type) :: linear
-      type(moist_math_grid_atomic_shell_constant_type) :: shells
-      integer, allocatable :: becke_k
+      type(moist_math_grid_radial_mapping_becke_type) :: becke
+      type(moist_math_grid_radial_mapping_knowles_type) :: knowles
+      type(moist_math_grid_radial_mapping_stretched_type) :: stretched
+      class(moist_math_grid_atomic_shell_type), allocatable :: shells
+      type(moist_math_grid_atomic_shell_constant_type) :: const_shells
+      type(moist_math_grid_atomic_shell_arc_type) :: arc_shells
+      type(moist_math_grid_atomic_shell_sector_type) :: sector_shells
+      real(wp), allocatable :: band_edges(:)
+      integer, allocatable :: becke_k, min_pts, max_pts
       real(wp), allocatable :: ssf_a, power_width
       integer :: scheme
 
@@ -165,6 +232,20 @@ contains
       case (grid_kind_molecular)
          call default_molecular_recipe(recipe, error)
          if (allocated(error)) return
+         select case (radial_rule_id(params%molecular%radial%rule))
+         case (radial_rule_midpoint)
+            call new_midpoint_rule(midpoint)
+            allocate (rule, source=midpoint)
+         case (radial_rule_chebyshev2)
+            call new_chebyshev2_rule(chebyshev2)
+            allocate (rule, source=chebyshev2)
+         case (radial_rule_gauss_legendre)
+            call new_gauss_legendre_rule(gauss_legendre)
+            allocate (rule, source=gauss_legendre)
+         case default
+            call fatal_error(error, "Unknown grid.molecular.radial.rule: "//trim(params%molecular%radial%rule))
+         end select
+         if (allocated(error)) return
          select case (radial_mapping_id(params%molecular%radial%mapping))
          case (radial_mapping_handymod)
             call new_handymod_mapping(handymod, 0.0_wp, params%molecular%radial%rmax, &
@@ -173,13 +254,72 @@ contains
          case (radial_mapping_linear)
             call new_linear_mapping(linear, 0.0_wp, params%molecular%radial%rmax, error)
             if (.not. allocated(error)) allocate (mapping, source=linear)
+         case (radial_mapping_becke)
+            if (allocated(params%molecular%radial%becke_scale)) then
+               call new_becke_mapping(becke, error, scale=params%molecular%radial%becke_scale)
+            else
+               call new_becke_mapping(becke, error, radius_factor=params%molecular%radial%becke_radius_factor)
+            end if
+            if (.not. allocated(error)) then
+               allocate (mapping, source=becke)
+               recipe%radial%rcut_upper = params%molecular%radial%rmax
+            end if
+         case (radial_mapping_knowles)
+            call new_knowles_mapping(knowles, params%molecular%radial%knowles_k, error, &
+               & scale=params%molecular%radial%knowles_scale)
+            if (.not. allocated(error)) then
+               allocate (mapping, source=knowles)
+               recipe%radial%rcut_upper = params%molecular%radial%rmax
+            end if
+         case (radial_mapping_stretched)
+            call new_stretched_mapping(stretched, 0.0_wp, params%molecular%radial%rmax, &
+               & params%molecular%radial%stretched_ratio, params%molecular%radial%stretched_transition, &
+               & params%molecular%radial%stretched_width, error)
+            if (.not. allocated(error)) allocate (mapping, source=stretched)
          case default
             call fatal_error(error, "Unknown grid.molecular.radial.mapping: "//trim(params%molecular%radial%mapping))
          end select
-         if (.not. allocated(error)) call new_constant_shell_policy(shells, params%molecular%angular%degree, error)
+         if (allocated(error)) return
+         if (params%molecular%angular%min_points > 0) min_pts = params%molecular%angular%min_points
+         if (params%molecular%angular%max_points > 0) max_pts = params%molecular%angular%max_points
+         select case (angular_policy_id(params%molecular%angular%policy))
+         case (angular_policy_constant)
+            call new_constant_shell_policy(const_shells, params%molecular%angular%degree, error, &
+               & min_points=min_pts, max_points=max_pts)
+            if (.not. allocated(error)) allocate (shells, source=const_shells)
+         case (angular_policy_arc)
+            if (.not. allocated(params%molecular%angular%spacing)) then
+               call fatal_error(error, "grid.molecular.angular policy 'arc' requires spacing")
+            else
+               if (allocated(params%molecular%angular%edges)) then
+                  band_edges = params%molecular%angular%edges
+               else
+                  allocate (band_edges(0))
+               end if
+               call new_arc_shell_policy(arc_shells, band_edges, params%molecular%angular%spacing, error, &
+                  & min_points=min_pts, max_points=max_pts)
+               if (.not. allocated(error)) allocate (shells, source=arc_shells)
+            end if
+         case (angular_policy_sector)
+            if (.not. allocated(params%molecular%angular%degrees)) then
+               call fatal_error(error, "grid.molecular.angular policy 'sector' requires degrees")
+            else
+               if (allocated(params%molecular%angular%edges)) then
+                  band_edges = params%molecular%angular%edges
+               else
+                  allocate (band_edges(0))
+               end if
+               call new_sector_shell_policy(sector_shells, band_edges, params%molecular%angular%degrees, error, &
+                  & min_points=min_pts, max_points=max_pts)
+               if (.not. allocated(error)) allocate (shells, source=sector_shells)
+            end if
+         case default
+            call fatal_error(error, "Unknown grid.molecular.angular.policy: "//trim(params%molecular%angular%policy))
+         end select
          if (allocated(error)) return
          recipe%radial%npts = params%molecular%radial%npts
-         deallocate (recipe%radial%mapping, recipe%shells)
+         deallocate (recipe%radial%rule, recipe%radial%mapping, recipe%shells)
+         allocate (recipe%radial%rule, source=rule)
          allocate (recipe%radial%mapping, source=mapping)
          allocate (recipe%shells, source=shells)
          scheme = partition_id(params%molecular%partition)
@@ -433,9 +573,17 @@ contains
       class(rism_molecular_radial_parameters_type), intent(inout) :: self
       type(rism_molecular_radial_parameters_type) :: defaults
       self%npts = defaults%npts
+      self%rule = defaults%rule
       self%mapping = defaults%mapping
       self%rmax = defaults%rmax
       self%handymod_exponent = defaults%handymod_exponent
+      if (allocated(self%becke_scale)) deallocate (self%becke_scale)
+      self%becke_radius_factor = defaults%becke_radius_factor
+      self%knowles_k = defaults%knowles_k
+      self%knowles_scale = defaults%knowles_scale
+      self%stretched_ratio = defaults%stretched_ratio
+      self%stretched_transition = defaults%stretched_transition
+      self%stretched_width = defaults%stretched_width
    end subroutine molecular_radial_defaults
 
    !> Register molecular radial settings
@@ -444,31 +592,71 @@ contains
    subroutine molecular_radial_entries(self)
       !> Molecular radial settings
       class(rism_molecular_radial_parameters_type), intent(inout), target :: self
+      integer :: map_id
       call self%register_int_scalar("npts", self%npts, level=2)
+      call self%register_string("rule", self%rule, level=3)
+      ! Older files selected HandyMod through its exponent. An explicit mapping takes precedence.
+      if (reading_input(self, "handymod_exponent")) self%mapping = "handymod"
       call self%register_string("mapping", self%mapping, level=2)
+      map_id = radial_mapping_id(self%mapping)
       call self%register_real_scalar("rmax", self%rmax, level=2)
       call self%register_real_scalar("handymod_exponent", self%handymod_exponent, &
-         & level=merge(3, print_hidden, radial_mapping_id(self%mapping) == radial_mapping_handymod))
+         & level=merge(3, print_hidden, map_id == radial_mapping_handymod))
+      call self%register_alloc_real_scalar("becke_scale", self%becke_scale, &
+         & level=merge(3, print_hidden, map_id == radial_mapping_becke))
+      call self%register_real_scalar("becke_radius_factor", self%becke_radius_factor, &
+         & level=merge(3, print_hidden, map_id == radial_mapping_becke .and. .not. allocated(self%becke_scale)))
+      call self%register_real_scalar("knowles_k", self%knowles_k, &
+         & level=merge(3, print_hidden, map_id == radial_mapping_knowles))
+      call self%register_real_scalar("knowles_scale", self%knowles_scale, &
+         & level=merge(3, print_hidden, map_id == radial_mapping_knowles))
+      call self%register_real_scalar("stretched_ratio", self%stretched_ratio, &
+         & level=merge(3, print_hidden, map_id == radial_mapping_stretched))
+      call self%register_real_scalar("stretched_transition", self%stretched_transition, &
+         & level=merge(3, print_hidden, map_id == radial_mapping_stretched))
+      call self%register_real_scalar("stretched_width", self%stretched_width, &
+         & level=merge(3, print_hidden, map_id == radial_mapping_stretched))
    end subroutine molecular_radial_entries
 
-   !> Check molecular radial count and mapping settings
+   !> Check molecular radial count, rule and mapping settings
    !>
-   !> @param[in,out] self Molecular radial settings, mapping name normalized to lower case
-   !> @param[out] error Unknown mapping, invalid count, radius or exponent
+   !> @param[in,out] self Molecular radial settings, names normalized to lower case
+   !> @param[out] error Unknown rule/mapping, invalid count, radius or parameter
    subroutine molecular_radial_validate(self, error)
       !> Molecular radial settings
       class(rism_molecular_radial_parameters_type), intent(inout) :: self
-      !> Unknown mapping, invalid count, radius or exponent
+      !> Unknown rule/mapping, invalid count, radius or parameter
       type(error_type), allocatable, intent(out) :: error
+      integer :: map_id
+      self%rule = to_lower(trim(adjustl(self%rule)))
       self%mapping = to_lower(trim(adjustl(self%mapping)))
-      if (radial_mapping_id(self%mapping) == radial_mapping_unknown) then
+      map_id = radial_mapping_id(self%mapping)
+      if (radial_rule_id(self%rule) == radial_rule_unknown) then
+         call fatal_error(error, "Unknown grid.molecular.radial.rule: "//trim(self%rule)// &
+            & " (choose midpoint, chebyshev2 or gauss_legendre)")
+      else if (map_id == radial_mapping_unknown) then
          call fatal_error(error, "Unknown grid.molecular.radial.mapping: "//trim(self%mapping)// &
-            & " (choose handymod or linear)")
+            & " (choose handymod, linear, becke, knowles or stretched)")
       else if (self%npts < 1 .or. .not. positive(self%rmax)) then
          call fatal_error(error, "grid.molecular.radial needs npts >= 1 and positive rmax (bohr)")
-      else if (radial_mapping_id(self%mapping) == radial_mapping_handymod .and. &
-         & .not. positive(self%handymod_exponent)) then
+      else if (map_id == radial_mapping_handymod .and. .not. positive(self%handymod_exponent)) then
          call fatal_error(error, "grid.molecular.radial needs a positive handymod_exponent")
+      else if (map_id == radial_mapping_becke .and. .not. allocated(self%becke_scale) .and. &
+         & .not. positive(self%becke_radius_factor)) then
+         call fatal_error(error, "grid.molecular.radial needs a positive becke_radius_factor")
+      else if (map_id == radial_mapping_knowles .and. &
+         & (.not. positive(self%knowles_k) .or. .not. positive(self%knowles_scale))) then
+         call fatal_error(error, "grid.molecular.radial needs positive knowles_k and knowles_scale (bohr)")
+      else if (map_id == radial_mapping_stretched .and. &
+         & (.not. positive(self%stretched_ratio) .or. .not. positive(self%stretched_width) .or. &
+         & .not. ieee_is_finite(self%stretched_transition) .or. &
+         & self%stretched_transition <= 0.0_wp .or. self%stretched_transition >= 1.0_wp)) then
+         call fatal_error(error, "grid.molecular.radial stretched mapping needs positive ratio and width "// &
+            & "and transition in (0, 1)")
+      else if (map_id == radial_mapping_becke .and. allocated(self%becke_scale)) then
+         if (.not. positive(self%becke_scale)) then
+            call fatal_error(error, "grid.molecular.radial needs a positive becke_scale (bohr)")
+         end if
       end if
    end subroutine molecular_radial_validate
 
@@ -479,8 +667,41 @@ contains
       !> Molecular angular settings
       class(rism_molecular_angular_parameters_type), intent(inout) :: self
       type(rism_molecular_angular_parameters_type) :: defaults
+      self%policy = defaults%policy
       self%degree = defaults%degree
+      self%edges = default_arc_edges
+      self%spacing = default_arc_spacing
+      if (allocated(self%degrees)) deallocate (self%degrees)
+      self%min_points = defaults%min_points
+      self%max_points = defaults%max_points
    end subroutine molecular_angular_defaults
+
+   !> Switch shell policies before setting explicit bands and bounds.
+   !> Selecting the active policy preserves its settings.
+   !>
+   !> @param[inout] self   Molecular angular settings
+   !> @param[in]    policy New shell policy
+   !> @param[out]   error  Unknown policy
+   subroutine molecular_angular_set_policy(self, policy, error)
+      !> Molecular angular settings
+      class(rism_molecular_angular_parameters_type), intent(inout) :: self
+      !> Shell policy name
+      character(len=*), intent(in) :: policy
+      !> Invalid policy name
+      type(error_type), allocatable, intent(out) :: error
+      integer :: pol_id
+
+      pol_id = angular_policy_id(policy)
+      if (pol_id == angular_policy_unknown) then
+         call fatal_error(error, "Unknown grid.molecular.angular.policy: "//trim(policy)// &
+            & " (choose constant, arc or sector)")
+         return
+      end if
+      if (pol_id == angular_policy_id(self%policy)) return
+      call self%init_defaults()
+      self%policy = to_lower(trim(adjustl(policy)))
+      if (pol_id /= angular_policy_arc) deallocate (self%edges)
+   end subroutine molecular_angular_set_policy
 
    !> Register molecular angular settings
    !>
@@ -488,19 +709,108 @@ contains
    subroutine molecular_angular_entries(self)
       !> Molecular angular settings
       class(rism_molecular_angular_parameters_type), intent(inout), target :: self
-      call self%register_int_scalar("degree", self%degree, level=2)
+      integer :: pol_id
+      logical :: explicit_edges
+
+      explicit_edges = reading_input(self, "edges")
+      ! A single degree selected a fixed Lebedev rule before shell policies were exposed.
+      if (reading_input(self, "degree")) self%policy = "constant"
+      call self%register_string("policy", self%policy, level=2)
+      pol_id = angular_policy_id(self%policy)
+      ! Only arc grids inherit the tuned bounds. Read any explicit bounds below.
+      if (reading_input(self) .and. pol_id /= angular_policy_arc) then
+         self%min_points = 0
+         self%max_points = 0
+         if (allocated(self%edges)) deallocate (self%edges)
+      end if
+      call self%register_int_scalar("degree", self%degree, &
+         & level=merge(2, print_hidden, pol_id == angular_policy_constant))
+      call self%register_alloc_real_vector("edges", self%edges, &
+         & level=merge(3, print_hidden, pol_id == angular_policy_arc .or. pol_id == angular_policy_sector))
+      call self%register_alloc_real_vector("spacing", self%spacing, &
+         & level=merge(2, print_hidden, pol_id == angular_policy_arc))
+      ! A lone arc spacing denotes one band. Explicit edges must always agree.
+      if (reading_input(self) .and. pol_id == angular_policy_arc .and. .not. explicit_edges) then
+         if (allocated(self%spacing)) then
+            if (size(self%spacing) == 1 .and. allocated(self%edges)) deallocate (self%edges)
+         end if
+      end if
+      call self%register_alloc_int_vector("degrees", self%degrees, &
+         & level=merge(2, print_hidden, pol_id == angular_policy_sector))
+      call self%register_int_scalar("min_points", self%min_points)
+      call self%register_int_scalar("max_points", self%max_points)
    end subroutine molecular_angular_entries
 
-   !> Check molecular angular resolution
+   !> Check molecular angular shell policy and bounds
    !>
    !> @param[in,out] self Molecular angular settings
-   !> @param[out] error Negative exactness degree
+   !> @param[out] error Unknown policy or invalid bounds/bands
    subroutine molecular_angular_validate(self, error)
       !> Molecular angular settings
       class(rism_molecular_angular_parameters_type), intent(inout) :: self
-      !> Negative exactness degree
+      !> Unknown policy or invalid bounds/bands
       type(error_type), allocatable, intent(out) :: error
-      if (self%degree < 0) call fatal_error(error, "grid.molecular.angular.degree must be nonnegative")
+      integer :: pol_id, nedge, i
+
+      self%policy = to_lower(trim(adjustl(self%policy)))
+      pol_id = angular_policy_id(self%policy)
+      if (pol_id == angular_policy_unknown) then
+         call fatal_error(error, "Unknown grid.molecular.angular.policy: "//trim(self%policy)// &
+            & " (choose constant, arc or sector)")
+         return
+      end if
+      if (self%degree < 0) then
+         call fatal_error(error, "grid.molecular.angular.degree must be nonnegative")
+         return
+      end if
+      if (self%min_points < 0 .or. self%max_points < 0) then
+         call fatal_error(error, "grid.molecular.angular min_points and max_points must be nonnegative")
+         return
+      end if
+      if (self%min_points > 0 .and. self%max_points > 0 .and. self%min_points > self%max_points) then
+         call fatal_error(error, "grid.molecular.angular min_points must not exceed max_points")
+         return
+      end if
+
+      nedge = 0
+      if (allocated(self%edges)) then
+         nedge = size(self%edges)
+         do i = 1, nedge
+            if (.not. positive(self%edges(i))) then
+               call fatal_error(error, "grid.molecular.angular edges must be positive (bohr)")
+               return
+            end if
+            if (i > 1) then
+               if (self%edges(i) <= self%edges(i - 1)) then
+                  call fatal_error(error, "grid.molecular.angular edges must be strictly ascending")
+                  return
+               end if
+            end if
+         end do
+      end if
+
+      select case (pol_id)
+      case (angular_policy_constant)
+         if (self%degree < 0) call fatal_error(error, "grid.molecular.angular.degree must be nonnegative")
+      case (angular_policy_arc)
+         if (.not. allocated(self%spacing)) then
+            call fatal_error(error, "grid.molecular.angular policy 'arc' requires spacing (bohr)")
+         else if (size(self%spacing) /= nedge + 1) then
+            call fatal_error(error, "grid.molecular.angular spacing length must equal size(edges) + 1")
+         else if (.not. all(ieee_is_finite(self%spacing)) .or. any(self%spacing <= 0.0_wp)) then
+            call fatal_error(error, "grid.molecular.angular spacing entries must be positive (bohr)")
+         end if
+      case (angular_policy_sector)
+         if (.not. allocated(self%degrees)) then
+            call fatal_error(error, "grid.molecular.angular policy 'sector' requires degrees")
+         else if (size(self%degrees) /= nedge + 1) then
+            call fatal_error(error, "grid.molecular.angular degrees length must equal size(edges) + 1")
+         else if (any(self%degrees < 0)) then
+            call fatal_error(error, "grid.molecular.angular degrees entries must be nonnegative")
+         end if
+      case default
+         call fatal_error(error, "Unknown grid.molecular.angular.policy: "//trim(self%policy))
+      end select
    end subroutine molecular_angular_validate
 
    !> Partition constant of a case-insensitive name; zero for anything else
@@ -523,6 +833,26 @@ contains
       end select
    end function partition_id
 
+   !> Radial quadrature rule of a case-insensitive name; radial_rule_unknown otherwise
+   !>
+   !> @param[in] name Rule name
+   pure function radial_rule_id(name) result(id)
+      !> Rule name
+      character(len=*), intent(in) :: name
+      !> Rule constant or radial_rule_unknown
+      integer :: id
+      select case (to_lower(trim(adjustl(name))))
+      case ("midpoint")
+         id = radial_rule_midpoint
+      case ("chebyshev2")
+         id = radial_rule_chebyshev2
+      case ("gauss_legendre")
+         id = radial_rule_gauss_legendre
+      case default
+         id = radial_rule_unknown
+      end select
+   end function radial_rule_id
+
    !> Radial mapping of a case-insensitive name; radial_mapping_unknown for anything else
    !>
    !> @param[in] name Mapping name
@@ -536,10 +866,36 @@ contains
          id = radial_mapping_handymod
       case ("linear")
          id = radial_mapping_linear
+      case ("becke")
+         id = radial_mapping_becke
+      case ("knowles")
+         id = radial_mapping_knowles
+      case ("stretched")
+         id = radial_mapping_stretched
       case default
          id = radial_mapping_unknown
       end select
    end function radial_mapping_id
+
+   !> Angular shell policy of a case-insensitive name; angular_policy_unknown otherwise
+   !>
+   !> @param[in] name Policy name
+   pure function angular_policy_id(name) result(id)
+      !> Policy name
+      character(len=*), intent(in) :: name
+      !> Policy constant or angular_policy_unknown
+      integer :: id
+      select case (to_lower(trim(adjustl(name))))
+      case ("constant")
+         id = angular_policy_constant
+      case ("arc")
+         id = angular_policy_arc
+      case ("sector")
+         id = angular_policy_sector
+      case default
+         id = angular_policy_unknown
+      end select
+   end function angular_policy_id
 
    !> Grid kind of a case-insensitive name; grid_kind_unknown for anything else
    !>

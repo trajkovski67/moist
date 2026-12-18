@@ -14,10 +14,12 @@
 !> - Finalization releases the engine and its plans
 module moist_model_moz_3d_equation
    use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+   use, intrinsic :: iso_fortran_env, only: sp => real32
    use mctc_env, only: wp, error_type, fatal_error
    use moist_context, only: resolve_num_threads
    use moist_math_grid_3d_base, only: moist_math_grid_3d_type, moist_math_grid_3d_trafo_type
    use moist_math_grid_3d_adjoint, only: volume_adjoint_type
+   use moist_math_grid_3d_molecular, only: moist_math_grid_3d_molecular_trafo_type
    use moist_model_moz_3d_susceptibility, only: uv3d_susceptibility_type
    use moist_model_moz_3d_kernel, only: uv3d_point_map, uv3d_point_jvp, uv3d_point_adjoint, uv3d_tail_adjoint
    use moist_model_moz_fields, only: copy_field
@@ -25,6 +27,14 @@ module moist_model_moz_3d_equation
    private
 
    public :: uv3d_equation_type
+
+   !> Private buffers for the optional single-precision molecular Jacobian
+   type :: single_jvp_workspace
+      !> Solvent response minus identity (nv, nv, number of distinct k shells)
+      real(sp), allocatable :: response(:, :, :)
+      !> Reciprocal fields (npts_k, nv)
+      complex(sp), allocatable :: ck(:, :), tk(:, :)
+   end type single_jvp_workspace
 
    !> Fixed 3D UV data, the owned grid and its transform engine
    !>
@@ -35,6 +45,8 @@ module moist_model_moz_3d_equation
    type :: uv3d_equation_type
       !> OpenMP team size of the k-point loops and the transforms; zero takes omp_get_max_threads
       integer :: nthreads = 0
+      !> Transform tolerance for early analytic Jacobian products, set before setup
+      real(wp) :: jvp_tol = 1.0e-3_wp
       !> Solvent sites, real-space points and k-points; 0 before setup
       integer, private :: nv = 0, ngrid = 0, nk = 0
       !> Inverse thermal energy, 1/Hartree
@@ -51,6 +63,8 @@ module moist_model_moz_3d_equation
       real(wp), allocatable, private :: r_work(:, :)
       !> k-space scratch, (npts_k, nv)
       complex(wp), allocatable, private :: ck_work(:, :), tk_work(:, :)
+      !> Shared by forward and adjoint Krylov cycles, allocated on first use
+      type(single_jvp_workspace), allocatable, private :: single
    contains
       !> Bind the grid and the fixed data
       procedure :: setup => equation_setup
@@ -62,6 +76,10 @@ module moist_model_moz_3d_equation
       procedure :: map => equation_map
       !> Derivative dc(r) -> dt(r)
       procedure :: jvp => equation_jvp
+      !> Whether the transform can perform the fused single-precision product
+      procedure :: supports_jvp_sp => equation_supports_jvp_sp
+      !> Residual Jacobian or its transpose applied to a single-precision direction
+      procedure :: jvp_sp => equation_jvp_sp
       !> Euclidean transpose; optionally also return the u_lr(k) sensitivity
       procedure :: adjoint => equation_adjoint
       !> Volume integral of a real-space field by the owned grid's quadrature
@@ -248,11 +266,13 @@ contains
 
    !> Derivative of the map: dt(r) = k2r(P^T dc(k) - dc(k)), dc(k) = r2k(dc(r))
    !>
-   !> @param[inout] self   equation after setup
-   !> @param[in]    dcr    direction dc(r), (ngrid, nv)
-   !> @param[out]   dtr    response dt(r), (ngrid, nv)
-   !> @param[out]   error  not set up, shape mismatch or transform failure
-   subroutine equation_jvp(self, dcr, dtr, error)
+   !> @param[inout] self     equation after setup
+   !> @param[in]    dcr      direction dc(r), (ngrid, nv)
+   !> @param[out]   dtr      response dt(r), (ngrid, nv)
+   !> @param[out]   error    not set up, shape mismatch or transform failure
+   !> @param[in]    inexact  optional flag allowing relaxed-tolerance Krylov transforms
+   !> @param[out]   relaxed  whether this product uses a looser transform plan
+   subroutine equation_jvp(self, dcr, dtr, error, inexact, relaxed)
       !> Equation
       class(uv3d_equation_type), intent(inout), target :: self
       !> Direction
@@ -261,14 +281,29 @@ contains
       real(wp), intent(out), contiguous, target :: dtr(:, :)
       !> Error handling
       type(error_type), allocatable, intent(out) :: error
+      !> Allow relaxed-tolerance transforms for inexact Krylov JVPs
+      logical, intent(in), optional :: inexact
+      logical, intent(out), optional :: relaxed
       integer :: ik
+      logical :: use_inexact
 
+      if (present(relaxed)) relaxed = .false.
+      use_inexact = .false.
+      if (present(inexact)) use_inexact = inexact
       call self%check_fields(dcr, dtr, error)
       if (allocated(error)) return
       call self%ensure_trafo(error)
       if (allocated(error)) return
+      use_inexact = use_inexact .and. self%trafo%relaxed_jvp
       call copy_field(dcr, self%r_work, resolve_num_threads(self%nthreads))
-      call self%trafo%fft_r2k(self%r_work, self%ck_work, error)
+      if (use_inexact) then
+         call self%trafo%fft_r2k_jvp(self%r_work, self%ck_work, error)
+         ! Setup can decline the optional relaxed plan and use full accuracy.
+         use_inexact = self%trafo%relaxed_jvp
+         if (present(relaxed)) relaxed = use_inexact
+      else
+         call self%trafo%fft_r2k(self%r_work, self%ck_work, error)
+      end if
       if (allocated(error)) return
       !$omp parallel do schedule(static) num_threads(resolve_num_threads(self%nthreads))
       do ik = 1, self%nk
@@ -276,8 +311,111 @@ contains
             & self%tk_work(ik, :))
       end do
       !$omp end parallel do
-      call self%trafo%fft_k2r(self%tk_work, dtr, error)
+      if (use_inexact) then
+         call self%trafo%fft_k2r_jvp(self%tk_work, dtr, error)
+      else
+         call self%trafo%fft_k2r(self%tk_work, dtr, error)
+      end if
    end subroutine equation_jvp
+
+   !> Whether the current engine offers packed single-precision transforms
+   !>
+   !> @param[in] self  Prepared equation
+   logical function equation_supports_jvp_sp(self) result(supported)
+      !> Prepared equation
+      class(uv3d_equation_type), intent(in) :: self
+
+      supported = .false.
+      if (.not. allocated(self%trafo)) return
+      select type (trafo => self%trafo)
+      type is (moist_math_grid_3d_molecular_trafo_type)
+         supported = trafo%supports_jvp_sp()
+      end select
+   end function equation_supports_jvp_sp
+
+   !> Apply the residual Jacobian or its Euclidean transpose with packed Krylov transforms.
+   !>
+   !> @param[inout] self    Prepared equation and scratch
+   !> @param[in] dc         Closure derivative (ngrid, nv)
+   !> @param[in] x          Krylov direction (ngrid, nv)
+   !> @param[out] y         Residual Jacobian product (ngrid, nv)
+   !> @param[inout] relaxed Request and report the relaxed transform
+   !> @param[out] ok        False requests a double-precision retry
+   !> @param[in] transposed  Apply x - dc*dt^T(x) with the full transform plan
+   subroutine equation_jvp_sp(self, dc, x, y, relaxed, ok, transposed)
+      !> Prepared equation
+      class(uv3d_equation_type), intent(inout) :: self
+      !> Closure derivative and direction (ngrid, nv)
+      real(sp), contiguous, intent(in) :: dc(:, :), x(:, :)
+      !> Jacobian product (ngrid, nv)
+      real(sp), contiguous, intent(out) :: y(:, :)
+      !> Requested and actual use of relaxed transforms
+      logical, intent(inout) :: relaxed
+      !> Execution status
+      logical, intent(out) :: ok
+      logical, optional, intent(in) :: transposed
+      logical :: adjoint
+      type(single_jvp_workspace), allocatable :: work
+      integer :: ik, shell, a, g, stat
+      complex(sp) :: h
+
+      ok = .false.
+      if (.not. self%supports_jvp_sp()) return
+      if (any(shape(x) /= [self%ngrid, self%nv]) .or. any(shape(dc) /= shape(x)) .or. any(shape(y) /= shape(x))) return
+
+      if (.not. allocated(self%single)) then
+         allocate (work, stat=stat)
+         if (stat /= 0) return
+         allocate (work%response(self%nv, self%nv, size(self%response%values, 3)), stat=stat)
+         if (stat == 0) allocate (work%ck(self%nk, self%nv), stat=stat)
+         if (stat == 0) allocate (work%tk(self%nk, self%nv), stat=stat)
+         if (stat /= 0) return
+         ! Form P - I before rounding so small diagonal corrections survive.
+         work%response(:, :, :) = real(self%response%values, sp)
+         do a = 1, self%nv
+            work%response(a, a, :) = real(self%response%values(a, a, :) - 1.0_wp, sp)
+         end do
+         call move_alloc(work, self%single)
+      end if
+      select type (trafo => self%trafo)
+      type is (moist_math_grid_3d_molecular_trafo_type)
+         adjoint = .false.
+         if (present(transposed)) adjoint = transposed
+         relaxed = relaxed .and. trafo%relaxed_jvp .and. .not. adjoint
+         associate (ck => self%single%ck, tk => self%single%tk, p => self%single%response)
+            if (adjoint) then
+               call trafo%fft_r2k_sp(x=x, f_k=ck, relaxed=relaxed, ok=ok)
+            else
+               call trafo%fft_r2k_sp(dc, x, ck, relaxed, ok)
+            end if
+            if (.not. ok) return
+            ! The response need not be symmetric in the two site indices.
+            !$omp parallel do schedule(static) num_threads(resolve_num_threads(self%nthreads)) private(shell, a, g, h)
+            do ik = 1, self%nk
+               shell = self%response%index(ik)
+               do a = 1, self%nv
+                  h = (0.0_sp, 0.0_sp)
+                  if (adjoint) then
+                     do g = 1, self%nv
+                        h = h + ck(ik, g)*p(a, g, shell)
+                     end do
+                  else
+                     do g = 1, self%nv
+                        h = h + ck(ik, g)*p(g, a, shell)
+                     end do
+                  end if
+                  tk(ik, a) = h
+               end do
+            end do
+            !$omp end parallel do
+            if (adjoint) then
+               call trafo%fft_k2r_sp(tk, x, y, relaxed, ok, dc)
+            else
+               call trafo%fft_k2r_sp(tk, x, y, relaxed, ok)
+            end if
+         end associate
+      end select
+   end subroutine equation_jvp_sp
 
    !> Transpose of c_s(r) -> t_s(r), optionally differentiating u_lr(k)
    !>
@@ -325,8 +463,10 @@ contains
       call self%ensure_trafo(error)
       if (allocated(error)) return
       if (present(grid_adjoint)) then
-         call self%map_reciprocal(cr, error)
-         if (allocated(error)) return
+         if (self%trafo%has_geometry_derivatives()) then
+            call self%map_reciprocal(cr, error)
+            if (allocated(error)) return
+         end if
          call self%trafo%accumulate_k2r_geometry(self%tk_work, wt, grid_adjoint, error)
          if (allocated(error)) return
       end if
@@ -465,6 +605,7 @@ contains
       if (allocated(self%trafo)) return
       call self%grid%new_trafo(self%trafo, error)
       if (allocated(error)) return
+      self%trafo%jvp_tol = self%jvp_tol
       call self%trafo%prepare(self%nv, error)
       if (allocated(error)) then
          call self%trafo%destroy()
@@ -483,6 +624,7 @@ contains
       class(uv3d_equation_type), intent(in) :: rhs
       call release(lhs)
       lhs%nthreads = rhs%nthreads
+      lhs%jvp_tol = rhs%jvp_tol
       if (.not. rhs%ready()) return
       allocate (lhs%grid, source=rhs%grid)
       lhs%response = rhs%response
@@ -511,6 +653,7 @@ contains
       if (allocated(self%r_work)) deallocate (self%r_work)
       if (allocated(self%ck_work)) deallocate (self%ck_work)
       if (allocated(self%tk_work)) deallocate (self%tk_work)
+      if (allocated(self%single)) deallocate (self%single)
       self%nv = 0
       self%ngrid = 0
       self%nk = 0

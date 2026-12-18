@@ -131,12 +131,16 @@ size_t ducc0_default_num_threads()
     {
     static size_t res = available_hardware_threads();
     auto evar=getenv("DUCC0_NUM_THREADS");
-    // fallback
-    if (!evar)
+    const bool from_omp = !evar;
+    if (from_omp)
       evar=getenv("OMP_NUM_THREADS");
     if (!evar)
       return res;
-    auto res2 = stringToData<long>(trim(std::string(evar)));
+    // OMP_NUM_THREADS may list nested team sizes. Use the outermost one.
+    std::string value(evar);
+    if (from_omp)
+      value = value.substr(0, value.find(','));
+    auto res2 = stringToData<long>(trim(value));
     MR_assert(res2>=0, "invalid value in DUCC0_NUM_THREADS/OMP_NUM_THREADS");
     if (res2==0)
       return res;

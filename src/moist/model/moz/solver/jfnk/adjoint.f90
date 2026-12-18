@@ -3,7 +3,7 @@ module moist_model_moz_solver_jfnk_adjoint
    use mctc_env, only: wp, error_type, fatal_error
    use moist_context, only: moist_context_type, resolve_num_threads
    use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
-   use moist_model_moz_solver_core_evaluator, only: moist_model_moz_solver_evaluator_type
+   use moist_model_moz_solver_core_evaluator, only: moist_model_moz_solver_evaluator_type, single_cycle_type
    use moist_model_moz_solver_core_adjoint, only: moist_model_moz_solver_jfnk_adjoint_parameters_type
    use moist_model_moz_solver_core_base, only: moist_model_moz_solver_type
    use moist_model_moz_solver_jfnk, only: moist_model_moz_solver_jfnk_type, &
@@ -32,28 +32,29 @@ contains
 
    !> Solve J**T*x = rhs without assembling J or changing the primal linearization
    !>
-   !> - Uses the shared GMRES through a linear JFNK evaluator
+   !> - Uses the shared GMRES/FGMRES through a linear JFNK evaluator
    !> - Tolerance is an absolute RMS of the unpreconditioned transpose residual
-   !> - A supplied left preconditioner acts on the transpose system and stays fixed per inner solve;
-   !>   a flexible one is refused
+   !> - A supplied preconditioner acts on the transpose system (left GMRES when fixed,
+   !>   flexible right FGMRES when `preconditioner%flexible()` is true)
    !> - A guess, e.g. the solution of a nearby system, replaces the zero start
    !>
    !> @param[in]    ctx              run context; verbosity and OpenMP team size of the inner solver
    !> @param[in]    evaluator        frozen primal operator, borrowed for this call
    !> @param[in]    rhs              Euclidean right-hand side (npts, ncol)
    !> @param[out]   solution         solution (npts, ncol); allocated only on success
-   !> @param[out]   error            invalid operator, controls, a flexible preconditioner or
-   !>                                 failure to converge
+   !> @param[out]   error            invalid operator, controls or failure to converge
    !> @param[in]    tolerance        positive absolute RMS threshold; default 1e-10
    !> @param[in]    max_iter         maximum linear refinement steps; default 32
-   !> @param[inout] preconditioner   borrowed left preconditioner for J**T
+   !> @param[inout] preconditioner   borrowed preconditioner for J**T
    !> @param[in]    guess            starting point (npts, ncol)
    !> @param[inout] workspace_owner  completed primal solver; its scratch is returned on success or failure,
    !>                                and its transpose controls apply when parameters is absent
    !> @param[in]    parameters       transpose Krylov restart and inner iterations; otherwise the owner's,
    !>                                else 50 and 50
+   !> @param[out]   nkrylov          Krylov steps over all transpose refinements
+   !> @param[inout] transpose_cycle  optional FP32 correction using the frozen transpose and its preconditioner
    subroutine solve_adjoint(ctx, evaluator, rhs, solution, error, tolerance, max_iter, preconditioner, guess, &
-      & workspace_owner, parameters)
+      & workspace_owner, parameters, nkrylov, transpose_cycle)
       !> Run context; verbosity and OpenMP team size of the inner solver
       type(moist_context_type), intent(in), target :: ctx
       !> Frozen primal operator, borrowed for this call
@@ -68,7 +69,7 @@ contains
       real(wp), optional, intent(in) :: tolerance
       !> Maximum linear refinement steps; default 32
       integer, optional, intent(in) :: max_iter
-      !> Optional borrowed left preconditioner for J**T
+      !> Optional borrowed preconditioner for J**T
       class(moist_model_moz_solver_preconditioner_type), target, optional, intent(inout) :: preconditioner
       !> Optional starting point with the shape of rhs
       real(wp), intent(in), optional :: guess(:, :)
@@ -77,6 +78,8 @@ contains
       class(moist_model_moz_solver_type), optional, intent(inout) :: workspace_owner
       !> Transpose Krylov controls; otherwise the owner's, else defaults
       type(moist_model_moz_solver_jfnk_adjoint_parameters_type), optional, intent(in) :: parameters
+      integer, optional, intent(out) :: nkrylov
+      class(single_cycle_type), optional, target, intent(inout) :: transpose_cycle
       !> Frozen transpose evaluator
       type(transpose_evaluator_type) :: linear
       !> Effective transpose Krylov controls
@@ -94,6 +97,7 @@ contains
       !> Whether the last evaluation was usable
       logical :: feasible
 
+      if (present(nkrylov)) nkrylov = 0
       tol = 1.0e-10_wp
       limit = 32
       if (present(tolerance)) tol = tolerance
@@ -108,12 +112,6 @@ contains
       if (.not. evaluator%has_adjoint()) then
          call fatal_error(error, "Adjoint solve requires an exact transpose operator")
          return
-      end if
-      if (present(preconditioner)) then
-         if (preconditioner%flexible()) then
-            call fatal_error(error, "A flexible preconditioner cannot precondition the transpose system")
-            return
-         end if
       end if
       if (size(rhs) == 0 .or. .not. all(ieee_is_finite(rhs)) .or. .not. ieee_is_finite(tol)) then
          call fatal_error(error, "Adjoint RHS must be nonempty and finite, with finite tolerance")
@@ -130,6 +128,9 @@ contains
          end if
       end if
       linear%primal => evaluator
+      ! Only a separately provided transpose cycle can be used here. Always
+      ! leave a refinement available for the ordinary solver.
+      if (present(transpose_cycle) .and. limit > 1) linear%single => transpose_cycle
       linear%nthreads = ctx%get_num_threads()
       linear%rhs = rhs
       allocate (x, mold=rhs)
@@ -174,6 +175,7 @@ contains
       if (present(workspace_owner)) call workspace_owner%exchange_workspace(solver%workspace)
       call solver%begin_stage()
       call adjoint_refine(solver, linear, x, next, residual, tol, limit, error)
+      if (present(nkrylov)) nkrylov = solver%nkrylov_total
       ! Every callback/convergence failure returns through this ownership boundary
       if (present(workspace_owner)) call workspace_owner%exchange_workspace(solver%workspace)
       if (allocated(error)) return
@@ -216,15 +218,25 @@ contains
          call solver%outer_step(linear, x, next, rms, feasible, error)
          if (allocated(error)) return
          if (.not. feasible) exit
-         ! outer_step reports the norm at x. Check the proposed iterate
-         ! before starting another Krylov solve on an already small residual.
-         call linear%residual(next, residual, feasible, error)
-         if (allocated(error)) return
-         if (.not. feasible) exit
-         rms = sqrt(sum(residual**2)/real(size(residual), wp))
+         ! With alpha_max = 1 the last accepted trial already has an exact,
+         ! unpreconditioned J^T x - rhs. Reuse it only for that very vector.
+         ! A zero step has no accepted trial and can leave unrelated scratch.
+         if (solver%prev_alpha > 0.0_wp .and. all(next == solver%workspace%ws_gamma_trial)) then
+            rms = sqrt(sum(solver%workspace%ws_f_trial**2)/real(size(next), wp))
+         else
+            call linear%residual(next, residual, feasible, error)
+            if (allocated(error)) return
+            if (.not. feasible) exit
+            rms = sqrt(sum(residual**2)/real(size(residual), wp))
+         end if
          if (.not. ieee_is_finite(rms)) exit
          x = next
          if (rms <= tol) return
+         ! Switch to the ordinary solver if three FP32 corrections were
+         ! insufficient, or the next correction is the last one allowed.
+         if (associated(linear%single) .and. iter >= min(3, limit - 1)) then
+            if (.not. linear%single%failed) call linear%single%reject()
+         end if
       end do
       call fatal_error(error, "Transpose system did not reach the requested adjoint tolerance")
    end subroutine adjoint_refine

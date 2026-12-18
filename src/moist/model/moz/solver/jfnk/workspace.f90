@@ -33,7 +33,7 @@ module moist_model_moz_solver_jfnk_workspace
       !>
       !> - Allocated only when a flexible preconditioner is applied
       real(wp), allocatable :: ws_zbasis(:, :)
-      !> Arnoldi basis (nflat, capacity + 1) and Hessenberg matrix (capacity + 1, capacity)
+      !> Optional FP64 Arnoldi basis (nflat, capacity + 1) and Hessenberg matrix (capacity + 1, capacity)
       !>
       !> - Capacity follows the requested restart, not the number of steps actually taken
       real(wp), allocatable :: ws_v(:, :), ws_h(:, :)
@@ -47,10 +47,12 @@ module moist_model_moz_solver_jfnk_workspace
       real(wp), allocatable :: ws_u(:, :), ws_c(:, :)
       !> Recycling Hessenberg copy (capacity + 1, capacity) and projection coefficients (recycle capacity, capacity)
       real(wp), allocatable :: ws_hbar(:, :), ws_bproj(:, :)
-      !> Stamp of the current allocation, unique across workspaces and threads; zero before allocation
+      !> Stamp of the common and recycle storage, unique across workspaces and threads
       integer(int64), private :: stamp = 0_int64
    contains
       procedure :: ensure => workspace_ensure
+      procedure :: ensure_basis => workspace_ensure_basis
+      procedure :: release_basis => workspace_release_basis
       procedure :: ensure_recycle => workspace_ensure_recycle
       procedure :: ensure_fd => workspace_ensure_fd
       procedure :: ensure_flexible => workspace_ensure_flexible
@@ -69,20 +71,21 @@ module moist_model_moz_solver_jfnk_workspace
 
 contains
 
-   !> Reuse compatible scratch or reallocate and first-touch every array
+   !> Reuse compatible scratch or reallocate and first-touch the requested arrays
    !>
-   !> - Shared scratch: reused with capacity >= m + 1; only recycling storage grows
-   !> - Standalone scratch: reused only with capacity m + 1 and recycle capacity kmax
+   !> - Shared scratch: reused with capacity >= m; only recycling storage grows
+   !> - Standalone scratch: reused only with capacity m and recycle capacity kmax
    !> - Reallocation drops every array, including FD and deflation scratch, and keeps `shared`
-   !> - True result: storage was (re)allocated and any recycled basis is invalid
+   !> - True result: common or recycle storage changed, invalidating any recycled basis
    !>
-   !> @param[inout] self      owned scratch
-   !> @param[in]    npts      grid points per field
-   !> @param[in]    npair     site pairs per field
-   !> @param[in]    m         restart dimension, positive
-   !> @param[in]    kmax      recycled dimension; zero allocates no recycled basis
-   !> @param[in]    nthreads  OpenMP team size for the first touch
-   function workspace_ensure(self, npts, npair, m, kmax, nthreads) result(reallocated)
+   !> @param[inout] self         owned scratch
+   !> @param[in]    npts         grid points per field
+   !> @param[in]    npair        site pairs per field
+   !> @param[in]    m            restart dimension, positive
+   !> @param[in]    kmax         recycled dimension; zero allocates no recycled basis
+   !> @param[in]    nthreads     OpenMP team size for the first touch
+   !> @param[in]    defer_basis  postpone FP64 basis allocation until the inner solve
+   function workspace_ensure(self, npts, npair, m, kmax, nthreads, defer_basis) result(reallocated)
       !> Owned scratch
       class(moist_model_moz_solver_workspace_type), intent(inout) :: self
       !> Grid points per field
@@ -95,48 +98,75 @@ contains
       integer, intent(in) :: kmax
       !> OpenMP team size for the first touch
       integer, intent(in) :: nthreads
+      !> Defer FP64 basis allocation until the inner solve
+      logical, optional, intent(in) :: defer_basis
       !> Whether storage was (re)allocated and any recycled basis is invalid
       logical :: reallocated
-      !> Flat field length
-      integer :: nflat
-      !> Shared flag carried over a reallocation
-      logical :: shared
+      !> Compatible field dimensions and shared flag carried over a reallocation
+      logical :: same_shape, shared
 
-      nflat = npts*npair
-      if (self%ws_nflat == nflat .and. self%ws_npts == npts .and. self%ws_npair == npair) then
-         if (allocated(self%ws_v)) then
-            if (self%shared .and. size(self%ws_v, 2) >= m + 1) then
-               reallocated = self%ensure_recycle(kmax, nthreads)
-               return
-            end if
-            reallocated = .false.
-            if (size(self%ws_v, 2) == m + 1) then
-               if (kmax == 0) then
-                  if (.not. allocated(self%ws_u)) return
-               else if (allocated(self%ws_u)) then
-                  if (size(self%ws_u, 2) == kmax) return
-               end if
-            end if
-         end if
+      same_shape = self%ws_npts == npts .and. self%ws_npair == npair
+      if (same_shape .and. self%shared .and. self%capacity() >= m) then
+         reallocated = self%ensure_recycle(kmax, nthreads)
+      else if (same_shape .and. self%capacity() == m .and. self%recycle_capacity() == kmax) then
+         reallocated = .false.
+      else
+         shared = self%shared
+         call clear_workspace(self)
+         self%shared = shared
+         call allocate_workspace(self, npts, npair, m, kmax, nthreads)
+         reallocated = .true.
       end if
 
-      shared = self%shared
-      call clear_workspace(self)
-      self%shared = shared
-      call allocate_workspace(self, npts, npair, m, kmax, nthreads)
-      reallocated = .true.
+      if (present(defer_basis)) then
+         if (defer_basis) return
+      end if
+      call self%ensure_basis(nthreads)
    end function workspace_ensure
+
+   !> Allocate the FP64 basis at the full shared capacity, including on a precision retry
+   !>
+   !> @param[inout] self      compatible field and Hessenberg scratch
+   !> @param[in]    nthreads  OpenMP team size for the first touch
+   subroutine workspace_ensure_basis(self, nthreads)
+      class(moist_model_moz_solver_workspace_type), intent(inout) :: self
+      integer, intent(in) :: nthreads
+      integer :: i, j
+
+      if (allocated(self%ws_v)) return
+      allocate (self%ws_v(self%ws_nflat, self%capacity() + 1))
+      ! Match first touch of every Krylov column to its later vector sweeps
+      !$omp parallel num_threads(nthreads) private(i, j)
+      do j = 1, size(self%ws_v, 2)
+         !$omp do schedule(static)
+         do i = 1, self%ws_nflat
+            self%ws_v(i, j) = 0.0_wp
+         end do
+         !$omp end do
+      end do
+      !$omp end parallel
+   end subroutine workspace_ensure_basis
+
+   !> Drop idle FP64 directions before an FP32 cycle obtains its own bases
+   !>
+   !> @param[inout] self  workspace retaining its fields, capacity and recycle storage
+   subroutine workspace_release_basis(self)
+      class(moist_model_moz_solver_workspace_type), intent(inout) :: self
+
+      if (allocated(self%ws_v)) deallocate (self%ws_v)
+      if (allocated(self%ws_zbasis)) deallocate (self%ws_zbasis)
+   end subroutine workspace_release_basis
 
    !> Grow optional recycling storage without replacing a shared Arnoldi basis
    !>
    !> - Projection rows follow the allocated Arnoldi capacity, not the requested restart
    !> - True result: recycling storage was replaced and any recycled basis is invalid
    !>
-   !> @param[inout] self      shape-compatible scratch with an allocated Arnoldi basis
+   !> @param[inout] self      shape-compatible scratch with an allocated Hessenberg matrix
    !> @param[in]    kmax      recycled dimension; zero does not consume storage
    !> @param[in]    nthreads  OpenMP team size for the first touch
    function workspace_ensure_recycle(self, kmax, nthreads) result(reallocated)
-      !> Shape-compatible scratch with an allocated Arnoldi basis
+      !> Shape-compatible scratch with an allocated Hessenberg matrix
       class(moist_model_moz_solver_workspace_type), intent(inout) :: self
       !> Recycled dimension; zero does not consume storage
       integer, intent(in) :: kmax
@@ -153,7 +183,7 @@ contains
          if (size(self%ws_u, 2) >= kmax) return
       end if
       nflat = self%ws_nflat
-      m = size(self%ws_v, 2) - 1
+      m = self%capacity()
       if (allocated(self%ws_u)) deallocate (self%ws_u, self%ws_c)
       deallocate (self%ws_bproj)
       allocate (self%ws_u(nflat, kmax), self%ws_c(nflat, kmax))
@@ -221,10 +251,9 @@ contains
       type(moist_model_moz_solver_workspace_type), intent(out) :: ws
    end subroutine clear_workspace
 
-   !> Allocate all solve arrays of cleared scratch and first-touch them
+   !> Allocate the common solve arrays of cleared scratch and first-touch them
    !>
-   !> - Krylov columns are touched with the same static schedule as later vector sweeps
-   !> - FD and deflation scratch stay unallocated until needed
+   !> - Arnoldi, FD and deflation scratch stay unallocated until needed
    !>
    !> @param[inout] self      cleared scratch
    !> @param[in]    npts      grid points per field
@@ -264,7 +293,6 @@ contains
       allocate (self%ws_r(nflat))
       allocate (self%ws_w(nflat))
 
-      allocate (self%ws_v(nflat, m + 1))
       allocate (self%ws_h(m + 1, m))
       allocate (self%ws_cs(m))
       allocate (self%ws_sn(m))
@@ -295,14 +323,6 @@ contains
          self%ws_w(i) = 0.0_wp
       end do
       !$omp end do
-      ! Match first touch of every Krylov column to its later vector sweeps
-      do j = 1, m + 1
-         !$omp do schedule(static)
-         do i = 1, nflat
-            self%ws_v(i, j) = 0.0_wp
-         end do
-         !$omp end do
-      end do
       do j = 1, kmax
          !$omp do schedule(static)
          do i = 1, nflat
@@ -328,7 +348,7 @@ contains
       field_shape = [self%ws_npts, self%ws_npair]
    end function workspace_field_shape
 
-   !> Restart capacity of the Krylov basis; zero before allocation
+   !> Restart capacity of the workspace, also when the FP64 basis is deferred
    pure function workspace_capacity(self) result(capacity)
       !> Owned scratch
       class(moist_model_moz_solver_workspace_type), intent(in) :: self
@@ -336,7 +356,7 @@ contains
       integer :: capacity
 
       capacity = 0
-      if (allocated(self%ws_v)) capacity = size(self%ws_v, 2) - 1
+      if (allocated(self%ws_h)) capacity = size(self%ws_h, 2)
    end function workspace_capacity
 
    !> Allocated recycled dimension; zero without a recycled basis
@@ -403,7 +423,8 @@ contains
 
    !> Stamp of the current allocation, for reuse checks
    !>
-   !> - Changes whenever storage is (re)allocated, also in place or at the same address
+   !> - Changes when common or recycle storage is (re)allocated, even at the same address
+   !> - Unchanged by optional scratch such as the FP64 Krylov directions
    !> - Moves with the storage when workspaces are exchanged
    pure function workspace_allocation_stamp(self) result(stamp)
       !> Owned scratch

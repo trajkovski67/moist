@@ -47,6 +47,7 @@ contains
       type(unittest_type), allocatable, intent(out) :: testsuite(:)
       testsuite = [new_unittest("equation_cartesian", equation_cartesian), &
          & new_unittest("equation_molecular", equation_molecular), &
+         & new_unittest("single_cycle_reuse", single_cycle_reuse), &
          & new_unittest("tables_cartesian", tables_cartesian), &
          & new_unittest("tables_molecular", tables_molecular), &
          & new_unittest("tables_weighted_cartesian", tables_weighted_cartesian), &
@@ -102,7 +103,343 @@ contains
    subroutine equation_molecular(error)
       type(error_type), allocatable, intent(out) :: error
       call equation_case(2, error)
+      if (.not. allocated(error)) call check_single_equation(error)
    end subroutine equation_molecular
+
+   !> Verify the complete residual Jacobian, changing solvent response and plan tolerance
+   subroutine check_single_equation(error)
+      use, intrinsic :: iso_fortran_env, only: sp => real32
+      type(error_type), allocatable, intent(out) :: error
+      type(moist_error), allocatable :: err
+      class(moist_math_grid_3d_type), allocatable :: grid
+      type(uv3d_equation_type) :: eq
+      type(uv3d_susceptibility_type) :: response
+      real(wp), allocatable :: sr(:, :), lr(:, :), ref(:, :)
+      complex(wp), allocatable :: uk(:, :)
+      real(sp), allocatable :: x(:, :), dc(:, :), y(:, :)
+      logical :: relaxed, ok
+      integer :: i, j
+
+      call make_uv3d_grid(2, grid, err)
+      call check_moist_error(error, err)
+      if (allocated(error)) return
+      select type (grid)
+      type is (moist_math_grid_3d_molecular_type)
+         call molecular_grid_set_kgrid(grid, 1.1_wp, err, nufft_tol=1.0e-7_wp)
+      end select
+      call check_moist_error(error, err)
+      if (allocated(error)) return
+      call make_uv3d_data(grid, response, sr, lr, uk)
+      call check_two_site_cycle(grid, response, sr, lr, uk, error)
+      if (allocated(error)) return
+      call check_adjoint_weight_range(grid, response, sr, lr, uk, error)
+      if (allocated(error)) return
+      allocate (ref, mold=sr)
+      x = real(20.0_wp*sr, sp)
+      dc = real(15.0_wp*lr, sp)
+      allocate (y, mold=x)
+      eq%nthreads = 2
+      do i = 1, 3
+         if (i == 2) then
+            eq%jvp_tol = 0.0_wp
+            response%values = 0.5_wp*response%values
+         else if (i == 3) then
+            ! This diagonal rounds to unity in FP32. Amplify its correction
+            ! so that the final product is well resolved in both directions.
+            response%values = 0.0_wp
+            do j = 1, response%nv
+               response%values(j, j, :) = 1.0_wp + 2.0_wp**(-26)
+            end do
+            dc = 2.0_sp**26
+         end if
+         call eq%setup(grid, response, uk, 1.7_wp, err)
+         if (.not. allocated(err)) call eq%jvp(real(dc, wp)*real(x, wp), ref, err)
+         call check_moist_error(error, err)
+         if (allocated(error)) return
+         ref = x - ref
+         do j = 1, 3
+            relaxed = j /= 2
+            call eq%jvp_sp(dc, x, y, relaxed, ok)
+            call check(error, ok .and. (relaxed .eqv. (j /= 2 .and. i == 1)), more="unexpected single plan selection")
+            if (allocated(error)) return
+            call check(error, all(abs(y - ref) <= merge(1.0e-2_wp, 1.0e-4_wp, relaxed)*maxval(abs(ref))), &
+               & more="fused molecular Jacobian disagrees with reference")
+            if (allocated(error)) return
+         end do
+         ! Nonuniform weights and nonsymmetric sites distinguish J from J^T.
+         call eq%adjoint(real(x, wp), ref, err)
+         call check_moist_error(error, err)
+         if (allocated(error)) return
+         ref = real(x, wp) - real(dc, wp)*ref
+         relaxed = .true.
+         call eq%jvp_sp(dc, x, y, relaxed, ok, transposed=.true.)
+         call check(error, ok .and. .not. relaxed, more="transpose used a relaxed plan or failed")
+         if (allocated(error)) return
+         call check(error, maxval(abs(y - ref)) <= 1.0e-5_wp*maxval(abs(ref)), &
+            & more="single transpose disagrees with double precision")
+         if (allocated(error)) return
+      end do
+   end subroutine check_single_equation
+
+   !> The two-site system needs neither a water layout nor a preset to use the FP32 cycle.
+   subroutine check_two_site_cycle(grid, response, sr, lr, uk, error)
+      class(moist_math_grid_3d_type), intent(in) :: grid
+      type(uv3d_susceptibility_type), intent(in) :: response
+      real(wp), intent(in) :: sr(:, :), lr(:, :)
+      complex(wp), intent(in) :: uk(:, :)
+      type(error_type), allocatable, intent(out) :: error
+      type(moist_error), allocatable :: err
+      type(moist_context_type), target :: ctx
+      type(model_moz_3d_parameters_type) :: params
+      type(lattice_source_type) :: source
+      type(uv3d_aux_preconditioner_type) :: aux
+      type(uv3d_problem_type) :: mixed, reference
+      real(wp), parameter :: beta = 1.7_wp, rho(2) = [0.01_wp, 0.014_wp]
+      real(wp) :: rmse, energy, ref_energy
+      real(wp), parameter :: shift = 0.4_wp, tol = 1.0e-10_wp, large_seed = 1.0e180_wp
+      real(wp), allocatable :: wr(:, :), wl(:, :), lambda(:, :), rhs(:, :), mu(:, :), saved(:, :)
+      complex(wp), allocatable :: wk(:, :)
+      integer :: niter
+      logical :: converged
+
+      call new_context(ctx, nthreads=2, verbosity=0)
+      params%closure = "KH"
+      params%tolerance = 1.0e-11_wp
+      params%precond = "cartesian-aux"
+      call aux%setup(grid, source, beta, 8, 4, 8, 0.005_wp, 2, err, precision=params%aux_precision, verify=params%aux_verify)
+      if (.not. allocated(err)) call new_uv3d_problem(mixed, ctx, grid, response, sr, lr, uk, rho, beta, params, err)
+      if (.not. allocated(err)) call mixed%solve(params%tolerance, params%maxiter, converged, rmse, niter, err, precond=aux)
+      call check_moist_error(error, err)
+      if (allocated(error)) return
+      call check(error, converged .and. mixed%work%single_jvp > 0 .and. mixed%work%precision_retries == 0, &
+         & more="two-site KH solve did not complete in mixed precision")
+      if (allocated(error)) return
+
+      ! Compare against an independent unpreconditioned FP64 solve.
+      params%precond = "none"
+      params%inner_precision = "fp64"
+      call new_uv3d_problem(reference, ctx, grid, response, sr, lr, uk, rho, beta, params, err)
+      if (.not. allocated(err)) call reference%solve(params%tolerance, params%maxiter, converged, rmse, niter, err)
+      if (.not. allocated(err)) call reference%free_energy(ref_energy, err)
+      if (.not. allocated(err)) call mixed%free_energy(energy, err)
+      call check_moist_error(error, err)
+      if (allocated(error)) return
+      call check(error, converged .and. reference%work%single_jvp == 0, more="two-site FP64 control failed")
+      if (allocated(error)) return
+      call check(error, energy, ref_energy, thr=5.0e-12_wp, more="two-site mixed and double energies differ")
+      if (allocated(error)) return
+      call check(error, maxval(abs(mixed%tr - reference%tr)), 0.0_wp, thr=5.0e-10_wp, more="two-site fields differ")
+      if (allocated(error)) return
+
+      ! A pure moment objective gives a simple independent FP64 J^T lambda - rhs check.
+      call mixed%response(shift, tol, wr, wl, wk, lambda, err, free_energy_weight=0.0_wp, precond=aux)
+      call check_moist_error(error, err)
+      if (allocated(error)) return
+      call check(error, mixed%work%adjoint_single_jvp > 0 .and. mixed%work%adjoint_precision_retries == 0 .and. &
+         & mixed%work%adjoint_single_jvp == mixed%work%adjoint_krylov, more="FP32 adjoint cycle was bypassed")
+      if (allocated(error)) return
+      allocate (mu, mold=lambda)
+      call mixed%equation%adjoint(lambda, mu, err)
+      call check_moist_error(error, err)
+      if (allocated(error)) return
+      rhs = shift*spread(grid%w, 2, 2)*spread(rho, 1, grid%ngrid)*mixed%dcdt/beta
+      call check(error, norm2(lambda - mixed%dcdt*mu - rhs) <= tol*norm2(rhs), more="FP64 transpose residual too large")
+      if (allocated(error)) return
+
+      ! The returned multiplier keeps the objective's scale. Reuse it for an ordinary seed.
+      saved = lambda
+      call mixed%response(large_seed*shift, tol, wr, wl, wk, lambda, err, free_energy_weight=0.0_wp, precond=aux)
+      call check_moist_error(error, err)
+      if (allocated(error)) return
+      call check(error, norm2(lambda/large_seed - saved) <= 5*tol*norm2(saved), more="large adjoint lost its scale")
+      if (allocated(error)) return
+      call mixed%response(shift, tol, wr, wl, wk, lambda, err, free_energy_weight=0.0_wp, precond=aux)
+      call check_moist_error(error, err)
+      if (allocated(error)) return
+      call check(error, norm2(lambda - saved) <= 5*tol*norm2(saved), more="large warm start changed the ordinary adjoint")
+      if (allocated(error)) return
+
+      ! Start partway to the solution so the warm transpose needs a correction.
+      ! A short restart forces the regular solver to retry at the same iterate.
+      lambda = 0.5_wp*saved
+      mixed%solver%adjoint%restart = 1
+      call mixed%response(shift, tol, wr, wl, wk, lambda, err, free_energy_weight=0.0_wp, precond=aux)
+      call check_moist_error(error, err)
+      if (allocated(error)) return
+      call check(error, mixed%work%adjoint_precision_retries == 1 .and. mixed%work%adjoint_single_jvp == 1 .and. &
+         & mixed%work%adjoint_krylov > 1, more="adjoint restart did not retry in FP64")
+      if (allocated(error)) return
+      call check(error, norm2(lambda - saved) <= 5*tol*norm2(saved), more="adjoint retry changed the solution")
+      if (allocated(error)) return
+
+      ! Exhaust the warm attempt after one accepted FP32 step. Retrying cold
+      ! must keep the product count without reporting a rejected direction.
+      call mixed%solve(params%tolerance, 1, converged, rmse, niter, err, precond=aux, guess=lr)
+      call check_moist_error(error, err)
+      if (allocated(error)) return
+      call check(error, niter == 2 .and. mixed%work%single_jvp > 0 .and. mixed%work%precision_retries == 0 .and. &
+         & mixed%work%full_jvp + mixed%work%relaxed_jvp > mixed%work%single_jvp, &
+         & more="cold retry must use FP64 and preserve the successful warm FP32 work")
+   end subroutine check_two_site_cycle
+
+   !> The transpose restricts Krylov vectors with inverse quadrature weights.
+   !> Even a normalized direction can exceed FP32 on the auxiliary lattice.
+   subroutine check_adjoint_weight_range(grid, response, sr, lr, uk, error)
+      use, intrinsic :: ieee_exceptions, only: ieee_flag_type, ieee_get_flag, ieee_set_flag, ieee_overflow, ieee_invalid
+      class(moist_math_grid_3d_type), intent(in) :: grid
+      type(uv3d_susceptibility_type), intent(in) :: response
+      real(wp), intent(in) :: sr(:, :), lr(:, :)
+      complex(wp), intent(in) :: uk(:, :)
+      type(error_type), allocatable, intent(out) :: error
+      type(moist_error), allocatable :: err
+      type(moist_context_type), target :: ctx
+      class(moist_math_grid_3d_type), allocatable :: scaled
+      type(model_moz_3d_parameters_type) :: params
+      type(lattice_source_type) :: source
+      type(uv3d_aux_preconditioner_type) :: aux
+      type(uv3d_aux_statistics_type) :: before, after
+      type(uv3d_problem_type) :: problem
+      type(ieee_flag_type), parameter :: flags(*) = [ieee_overflow, ieee_invalid]
+      real(wp), parameter :: beta = 1.7_wp, rho(2) = [0.01_wp, 0.014_wp], shift = 0.4_wp, tol = 1.0e-10_wp
+      real(wp), allocatable :: wr(:, :), wl(:, :), lambda(:, :), mu(:, :), rhs(:, :)
+      complex(wp), allocatable :: wk(:, :)
+      real(wp) :: rmse
+      integer :: niter
+      logical :: converged, previous(size(flags)), raised(size(flags))
+
+      ! IEEE flags are thread-local.
+      call new_context(ctx, nthreads=1, verbosity=0)
+      allocate (scaled, source=grid)
+      scaled%nthreads = 1
+      scaled%w = 1.0e-50_wp*grid%w
+      params%closure = "KH"
+      params%precond = "cartesian-aux"
+      call aux%setup(scaled, source, beta, 8, 4, 8, 0.005_wp, 1, err)
+      if (.not. allocated(err)) call new_uv3d_problem(problem, ctx, scaled, response, sr, lr, uk, rho, beta, params, err)
+      if (.not. allocated(err)) call problem%solve(tol, params%maxiter, converged, rmse, niter, err, precond=aux)
+      call check_moist_error(error, err)
+      if (allocated(error)) return
+      call check(error, converged, more="KH solve with small quadrature weights failed")
+      if (allocated(error)) return
+
+      before = aux%statistics()
+      call ieee_get_flag(flags, previous)
+      call ieee_set_flag(flags, .false.)
+      call problem%response(shift, tol, wr, wl, wk, lambda, err, free_energy_weight=0.0_wp, precond=aux)
+      call ieee_get_flag(flags, raised)
+      call ieee_set_flag(flags, previous)
+      call check_moist_error(error, err)
+      if (allocated(error)) return
+      call check(error, .not. any(raised), more="transpose with small quadrature weights raised overflow or invalid")
+      if (allocated(error)) return
+      after = aux%statistics()
+      call check(error, after%napply > before%napply .and. all(after%nfallback == before%nfallback), &
+         & more="expected a successful auxiliary transpose solve with small weights")
+      if (allocated(error)) return
+      allocate (mu, mold=lambda)
+      call problem%equation%adjoint(lambda, mu, err)
+      call check_moist_error(error, err)
+      if (allocated(error)) return
+      rhs = shift*spread(scaled%w, 2, 2)*spread(rho, 1, scaled%ngrid)*problem%dcdt/beta
+      call check(error, norm2(lambda - problem%dcdt*mu - rhs) <= tol*norm2(rhs), &
+         & more="small-weight transpose residual too large")
+   end subroutine check_adjoint_weight_range
+
+   !> Grow the restart on one grid, then reuse the same FP32 cycle on a larger grid.
+   !>
+   !> @param[out] error  Test failure
+   subroutine single_cycle_reuse(error)
+      use, intrinsic :: iso_fortran_env, only: sp => real32
+      use moist_model_moz_3d_single, only: uv3d_single_cycle_type
+      use test_helpers, only: get_test_water
+      type(error_type), allocatable, intent(out) :: error
+      type(moist_error), allocatable :: err
+      type(structure_type) :: mol
+      type(moist_math_grid_atomic_recipe_type) :: recipe
+      type(moist_math_grid_3d_molecular_type) :: grid
+      type(uv3d_susceptibility_type) :: response
+      type(lattice_source_type) :: source
+      type(uv3d_equation_type), target :: eq
+      type(uv3d_aux_preconditioner_type), target :: aux
+      type(uv3d_single_cycle_type) :: cycle
+      real(wp), allocatable, target :: dc(:, :)
+      real(wp), allocatable :: field(:, :), rhs(:), delta(:), dt(:, :)
+      complex(wp), allocatable :: uk(:, :)
+      ! The one-step relative residual is about 5e-4 on both grids.
+      real(wp), parameter :: eta = 1.0e-4_wp
+      real(wp), parameter :: scales(*) = [1.0_wp, 1.0e25_wp, 1.0e-25_wp]
+      real(wp) :: slope, saved
+      integer :: nrad, steps, previous_size, i
+      logical :: ok
+
+      call get_test_water(mol)
+      eq%nthreads = 2
+      cycle%equation => eq
+      cycle%aux => aux
+      previous_size = 0
+      do nrad = 7, 8
+         call get_qc_handymod_recipe(recipe, err, nrad=nrad, degree=5, rmax=4.0_wp)
+         if (.not. allocated(err)) call new_molecular_point_grid(grid, err, recipe=recipe, dr=1.1_wp, nufft_tol=1.0e-7_wp)
+         if (.not. allocated(err)) call grid%update(mol, err)
+         call check_moist_error(error, err)
+         if (allocated(error)) return
+         call check(error, grid%ngrid > previous_size, more="FP32 reuse test needs a larger field")
+         if (allocated(error)) return
+         previous_size = grid%ngrid
+
+         call make_uv3d_data(grid, response, field, dc, uk)
+         call eq%setup(grid, response, uk, 1.7_wp, err)
+         if (.not. allocated(err)) call aux%setup(grid, source, 1.7_wp, 8, 4, 8, 0.005_wp, 2, err)
+         call check_moist_error(error, err)
+         if (allocated(error)) return
+         dc = 15.0_wp*dc
+         cycle%derivative => dc
+         call aux%attach()
+         call aux%refresh(dc)
+         rhs = reshape(field, [size(field)])
+         allocate (delta(size(rhs)), dt(grid%ngrid, response%nv))
+         if (nrad == 7) then
+            ! Direct callers may omit allow_relaxed, even for a loose cycle.
+            call cycle%solve(rhs, delta, 1, 0.95_wp, .true., steps, slope, ok)
+            call check(error, ok .and. steps == 1 .and. cycle%full == 1 .and. cycle%relaxed == 0, &
+               & more="an unbound relaxation flag should select the full plan")
+            if (allocated(error)) return
+
+            ! Check the cycle's own range guard before refreshing the lattice.
+            saved = dc(1, 1)
+            dc(1, 1) = 2.0_wp*real(huge(1.0_sp), wp)
+            call cycle%solve(rhs, delta, 1, 0.95_wp, .true., steps, slope, ok)
+            call check(error, .not. ok .and. steps == 0, more="oversized FP32 derivative reached Arnoldi")
+            if (allocated(error)) return
+            call aux%refresh(dc)
+            call check(error, .not. aux%can_apply_sp(), more="oversized derivative allowed FP32 lattice products")
+            if (allocated(error)) return
+            dc(1, 1) = saved
+            call aux%refresh(dc)
+            call check(error, aux%can_apply_sp(), more="FP32 lattice stayed disabled after a safe refresh")
+            if (allocated(error)) return
+         end if
+         ! Include scales whose squared norms overflow or underflow in FP32.
+         do i = 1, size(scales)
+            call cycle%solve(scales(i)*rhs, delta, 30, eta, .true., steps, slope, ok)
+            call check(error, ok .and. steps > 1 .and. .not. cycle%failed, more="resized FP32 cycle failed")
+            if (allocated(error)) return
+            call check(error, abs(slope/scales(i)**2/dot_product(rhs, rhs) + 1.0_wp) < 1.0e-5_wp, &
+               & more="FP32 cycle lost the scale of the slope")
+            if (allocated(error)) return
+            ! Recompute the true residual with the double-precision operator.
+            delta = delta/scales(i)
+            call eq%jvp(dc*reshape(delta, shape(field)), dt, err)
+            call check_moist_error(error, err)
+            if (allocated(error)) return
+            call check(error, norm2(reshape(delta, shape(field)) - dt - field) <= eta*norm2(field), &
+               & more="resized FP32 cycle missed its residual target")
+            if (allocated(error)) return
+         end do
+         call aux%detach()
+         deallocate (delta, dt)
+      end do
+   end subroutine single_cycle_reuse
 
    !> Equation dot identities, complex tail finite differences and J^T pairing.
    subroutine equation_case(kind, error)
@@ -152,6 +489,8 @@ contains
             if (.not. allocated(err)) call plus%setup(grid, response, uk + eps*du, beta, err)
             if (.not. allocated(err)) call minus%setup(grid, response, uk - eps*du, beta, err)
          end if
+         call check(error, .not. eq%supports_jvp_sp(), more="Cartesian or tight transform accepted single precision")
+         if (allocated(error)) return
          if (.not. allocated(err)) call eq%jvp(v, jv, err)
          if (.not. allocated(err)) call eq%adjoint(seed, wc, err, wk=wk)
          if (.not. allocated(err)) call plus%map(sr, tp, err)
@@ -303,6 +642,9 @@ contains
             dots(3, is) = real(sum(conjg(wk)*real(dk, wp)), wp)
             dots(4, is) = real(sum(conjg(wk)*cmplx(0.0_wp, 1.0_wp, wp)*aimag(dk)), wp)
          end do
+         call check(error, maxval(abs(dots(:, 2) - dots(:, 1) - dots(:, 4))), 0.0_wp, &
+            & thr=1.0e-8_wp*max(1.0e-3_wp, maxval(abs(dots))), more="raw + moment table adjoints differ")
+         if (allocated(error)) return
          do itab = 1, 4
             vs = sr
             vl = lr
@@ -352,11 +694,44 @@ contains
       call check(error, maxval(abs(wr - old_wr)) + maxval(abs(wl - old_wl)) + maxval(abs(wk - old_wk)) &
          & <= 1.0e-8_wp*max(1.0e-3_wp, maxval(abs(old_wr))), more="warm-started response differs")
       if (allocated(error)) return
+      ! Squaring a very small coefficient in an unscaled residual norm would
+      ! incorrectly accept a zero adjoint. Compare in the original units.
+      call problem%response(1.0e-180_wp*shifts(4), 1.0e-10_wp, wr, wl, wk, lambda, err, free_energy_weight=0.0_wp)
+      call check_moist_error(error, err)
+      if (allocated(error)) return
+      call check(error, maxval(abs(wr/1.0e-180_wp - old_wr)) + maxval(abs(wl/1.0e-180_wp - old_wl)) &
+         & + maxval(abs(wk/1.0e-180_wp - old_wk)) <= 1.0e-8_wp*max(1.0e-3_wp, maxval(abs(old_wr))), &
+         & more="tiny moment response lost the implicit contribution")
+      if (allocated(error)) return
       call problem%response(0.0_wp, 1.0e-10_wp, wr, wl, wk, lambda, err, free_energy_weight=0.0_wp)
       call check_moist_error(error, err)
       if (allocated(error)) return
       call check(error, maxval(abs(wr)) + maxval(abs(wl)) + maxval(abs(wk)) + maxval(abs(lambda)), 0.0_wp, &
          & thr=1.0e-25_wp, more="zero objective has nonzero adjoints")
+      if (allocated(error)) return
+      if (kind == 1 .or. kind == 2) then
+         ! With zero tails and a diagonal susceptibility the raw analytic
+         ! multiplier solves the transpose equation for both grid types.
+         response%values(1, 2, :) = 0.0_wp
+         response%values(2, 1, :) = 0.0_wp
+         lr = 0.0_wp
+         uk = 0.0_wp
+         call solve_terms(sr, lr, uk, gp, dp)
+         if (allocated(error)) return
+         deallocate (lambda)
+         call problem%response(0.0_wp, 1.0e-10_wp, wr, wl, wk, lambda, err)
+         call check_moist_error(error, err)
+         if (allocated(error)) return
+         call check(error, problem%work%adjoint_krylov == 0 .and. problem%work%adjoint_products == 1, &
+            & more="analytic multiplier should need just one true residual check")
+         if (allocated(error)) return
+         do col = 1, size(wr, 2)
+            call check(error, maxval(abs(wr(:, col) - problem%rho(col)*grid%w* &
+               & (1.0_wp + problem%tr(:, col) + problem%cr(:, col)))), 0.0_wp, thr=1.0e-10_wp, &
+               & more="unsplit analytic response differs from the distribution function")
+            if (allocated(error)) return
+         end do
+      end if
       write (*, "(a,i0,a,es12.4)") "  3D table FD grid=", kind, " max scaled error=", max_error
       call ctx%delete()
 
@@ -513,6 +888,8 @@ contains
       type(uv3d_problem_type) :: problem
       type(model_moz_3d_parameters_type) :: params
       real(wp), allocatable :: sr(:, :), lr(:, :), old_t(:, :), bad_sr(:, :)
+      real(wp), allocatable :: wr(:, :), wl(:, :), lambda(:, :)
+      complex(wp), allocatable :: wk(:, :)
       complex(wp), allocatable :: uk(:, :)
       real(wp) :: rmse
       logical :: converged
@@ -533,12 +910,24 @@ contains
       params%closure = "KH"
       params%solver%name = "PICARD"
       call new_uv3d_problem(problem, ctx, grid, response, sr, lr, uk, [0.01_wp, 0.014_wp], 1.7_wp, params, err)
+      call check_moist_error(error, err)
+      if (allocated(error)) return
+      call problem%response(0.0_wp, 1.0e-10_wp, wr, wl, wk, lambda, err)
+      call check(error, allocated(err), more="response before a primal solve was accepted")
+      if (allocated(error)) return
+      deallocate (err)
       if (.not. allocated(err)) call problem%solve(1.0e-12_wp, 2, converged, rmse, niter, err)
       call check_moist_error(error, err)
       if (allocated(error)) return
       call check(error, converged, more="fallback reference did not converge")
       if (allocated(error)) return
       old_t = problem%tr
+      call problem%update_potential(sr, lr, uk, err)
+      call check_moist_error(error, err)
+      if (allocated(error)) return
+      call problem%response(0.0_wp, 1.0e-10_wp, wr, wl, wk, lambda, err)
+      call check(error, allocated(err), more="retained warm guess was accepted as a current solution")
+      if (allocated(error)) return
       call problem%update_potential(sr, lr, uk(:, :1), err)
       call check(error, allocated(err) .and. all(problem%tr == old_t), more="invalid update damaged the kept fields")
       if (allocated(error)) return
@@ -562,11 +951,23 @@ contains
       call check(error, allocated(err) .and. .not. converged, more="invalid cold and warm potentials were accepted")
       if (allocated(error)) return
       deallocate (err)
+      call problem%response(0.0_wp, 1.0e-10_wp, wr, wl, wk, lambda, err)
+      call check(error, allocated(err), more="response after a failed solve was accepted")
+      if (allocated(error)) return
       call problem%update_potential(sr, lr, uk, err)
+      call check_moist_error(error, err)
+      if (allocated(error)) return
+      call problem%response(0.0_wp, 1.0e-10_wp, wr, wl, wk, lambda, err)
+      call check(error, allocated(err), more="stale response after changing tables was accepted")
+      if (allocated(error)) return
+      deallocate (err)
       if (.not. allocated(err)) call problem%solve(1.0e-12_wp, 2, converged, rmse, niter, err, reuse_initial_guess=.true.)
       call check_moist_error(error, err)
       if (allocated(error)) return
       call check(error, converged .and. niter == 1 .and. all(problem%tr == old_t), more="failed solve poisoned recovery")
+      if (allocated(error)) return
+      call problem%response(0.0_wp, 1.0e-10_wp, wr, wl, wk, lambda, err)
+      call check_moist_error(error, err)
       call ctx%delete()
    end subroutine scf_fallback
 
@@ -703,6 +1104,38 @@ contains
       call check_moist_error(error, err)
       if (allocated(error)) return
       call check(error, converged .and. niter == cold_steps, more="infeasible warm guess did not start from ts0")
+      if (allocated(error)) return
+
+      ! At fixed geometry a large change can leave a finite but unusable HNC field.
+      ! With the identity response, Picard halves the distance on every step.
+      params%closure = "HNC"
+      params%closure_ramp = .true.
+      call new_uv3d_problem(problem, ctx, grid, response, sr, lr, uk, [0.01_wp, 0.014_wp], 1.7_wp, params, err)
+      if (.not. allocated(err)) call problem%solve(1.0e-8_wp, 64, converged, rmse, cold_steps, err)
+      call check_moist_error(error, err)
+      if (allocated(error)) return
+      call check(error, converged, more="HNC ramp reference did not converge")
+      if (allocated(error)) return
+      reference = problem%tr
+      problem%tr = reference + 2.0_wp
+      call problem%solve(1.0e-8_wp, 64, converged, rmse, niter, err, reuse_initial_guess=.true.)
+      call check_moist_error(error, err)
+      if (allocated(error)) return
+      call check(error, converged .and. niter == cold_steps, more="large retained HNC field skipped the cold ramp")
+      if (allocated(error)) return
+      call check(error, maxval(abs(problem%tr - reference)), 0.0_wp, thr=1.0e-13_wp, more="HNC restart changed the root")
+      if (allocated(error)) return
+
+      ! The same displacement supplied explicitly must be tried, even with a ramp.
+      call problem%solve(1.0e-8_wp, 64, converged, rmse, niter, err, guess=reference + 2.0_wp)
+      call check_moist_error(error, err)
+      if (allocated(error)) return
+      call check(error, converged .and. niter /= cold_steps, more="explicit HNC field silently replaced")
+      if (allocated(error)) return
+      call problem%solve(1.0e-8_wp, 64, converged, rmse, niter, err, reuse_initial_guess=.true.)
+      call check_moist_error(error, err)
+      if (allocated(error)) return
+      call check(error, converged .and. niter == 0, more="converged HNC field did not survive reuse")
       call ctx%delete()
    end subroutine ts0_fallback
 
@@ -774,7 +1207,7 @@ contains
 
    !> Real cSPCE-water solution, with fixed bulk shared across the FD perturbations.
    subroutine host_model(ctx, correction, mode, model, solvent, err, reuse_initial_guess, drism, reuse_bulk, aux_n, &
-         & ec_order)
+         & ec_order, aux_guess, hnc_ramp, pc_plus_response)
       type(moist_context_type), intent(in), target :: ctx
       character(len=*), intent(in) :: correction
       integer, intent(in) :: mode
@@ -785,6 +1218,10 @@ contains
       logical, intent(in), optional :: drism
       !> Reuse a fixed bulk solution with matching settings across test cases
       logical, intent(in), optional :: reuse_bulk
+      character(len=*), intent(in), optional :: aux_guess
+      !> Select HNC and enable or disable its closure ramp
+      logical, intent(in), optional :: hnc_ramp
+      logical, intent(in), optional :: pc_plus_response
       !> Use the cartesian-aux preconditioner with this lattice and half of it nested
       integer, intent(in), optional :: aux_n
       !> EC tail multipole order of mode 2; charges (0) by default
@@ -807,6 +1244,15 @@ contains
          if (drism) params%solvent%theory = "DRISM"
       end if
       params%correction = correction
+      if (present(pc_plus_response)) params%pc_plus_response = pc_plus_response
+      if (present(hnc_ramp)) then
+         params%closure = "HNC"
+         params%closure_ramp = hnc_ramp
+      end if
+      if (present(aux_guess)) then
+         params%aux_guess = aux_guess
+         params%precond_aux_n = 16
+      end if
       if (present(aux_n)) then
          params%precond = "cartesian-aux"
          params%precond_aux_n = aux_n
@@ -998,8 +1444,9 @@ contains
       type(potential_sites_type) :: sites
       type(structure_type) :: mol
       real(wp), parameter :: eps = 1.0e-5_wp
-      real(wp), allocatable :: phi(:), direction(:), derivative(:)
-      real(wp) :: r(3), ep, em, fd, dot
+      real(wp), allocatable :: phi(:), direction(:), derivative(:), raw(:), post(:)
+      real(wp) :: r(3), ep, em, fd, dot, eplus, eraw, escf, epost
+      type(model_moz_3d_thermodynamics_type) :: thermo
       integer :: i, a
 
       call new_context(ctx, nthreads=2, verbosity=0)
@@ -1018,6 +1465,7 @@ contains
          direction(i) = 0.1_wp*sin(0.4_wp*r(1))*exp(-sum(r**2)/40.0_wp)
       end do
       call host_response(model, phi, .true., derivative, err)
+      if (.not. allocated(err)) call host_energy(model, phi, .true., eplus, err)
       if (.not. allocated(err)) call host_energy(model, phi + eps*direction, .true., ep, err)
       if (.not. allocated(err)) call host_energy(model, phi - eps*direction, .true., em, err)
       call check_moist_error(error, err)
@@ -1029,6 +1477,41 @@ contains
       call check(error, dot, fd, thr=2.0e-5_wp*max(1.0e-4_wp, abs(fd)), more="EC field and fitted-tail response")
       write (*, "(a,i0,a,es12.4)") "  3D host-field FD (EC order ", ec_order, ") scaled error=", &
          & abs(dot - fd)/max(1.0e-4_wp, abs(fd))
+      if (allocated(error)) return
+
+      ! At the same host input post-SCF PC+ must reproduce both independent references.
+      call host_model(ctx, "none", 2, model, solvent, err, ec_order=ec_order, reuse_bulk=.true.)
+      if (.not. allocated(err)) call host_energy(model, phi, .true., eraw, err)
+      if (.not. allocated(err)) call host_response(model, phi, .true., raw, err)
+      if (.not. allocated(err)) call host_model(ctx, "pc+", 2, model, solvent, err, ec_order=ec_order, &
+         & reuse_bulk=.true., pc_plus_response=.false.)
+      if (.not. allocated(err)) call host_response(model, phi, .true., post, err)
+      if (.not. allocated(err)) call host_energy(model, phi, .true., escf, err)
+      if (.not. allocated(err)) call model%thermodynamics(thermo, err)
+      if (.not. allocated(err)) call thermo%corrected_energy("PC+", epost, err)
+      call check_moist_error(error, err)
+      if (allocated(error)) return
+      call check(error, allocated(raw) .and. allocated(post), more="missing EC response without PC+ feedback")
+      if (allocated(error)) return
+      call check(error, escf, eraw, thr=1.0e-12_wp, more="PC+ leaked into the SCF energy")
+      if (allocated(error)) return
+      call check(error, epost, eplus, thr=1.0e-12_wp, more="post-SCF PC+ energy changed at fixed input")
+      if (allocated(error)) return
+      call check(error, maxval(abs(post - raw)), 0.0_wp, thr=1.0e-11_wp, more="PC+ leaked into the host response")
+      if (allocated(error)) return
+      call check(error, maxval(abs(derivative - post)) > 1.0e-9_wp, more="PC+ test has no field sensitivity")
+      if (allocated(error)) return
+      call host_energy(model, phi + eps*direction, .true., ep, err)
+      if (.not. allocated(err)) call host_energy(model, phi - eps*direction, .true., em, err)
+      call check_moist_error(error, err)
+      if (allocated(error)) return
+      fd = (ep - em)/(2.0_wp*eps)
+      call check(error, sum(post*direction), fd, thr=2.0e-5_wp*max(1.0e-4_wp, abs(fd)), more="raw EC field response")
+      if (allocated(error)) return
+      if (ec_order == 0) then
+         call host_model(ctx, "PC+", 1, model, solvent, err, reuse_bulk=.true., pc_plus_response=.false.)
+         call check(error, allocated(err), more="post-SCF PC+ accepted without EC")
+      end if
    end subroutine host_field_case
 
    !> Fixed potentials yield an empty host response despite their RISM adjoint.
@@ -1193,18 +1676,21 @@ contains
    subroutine gradient_ec(error)
       type(error_type), allocatable, intent(out) :: error
       call gradient_case(1, 2, error)
+      if (.not. allocated(error)) call gradient_case(1, 2, error, pc_plus_response=.false.)
    end subroutine gradient_ec
 
    !> Cartesian gradient with fitted tail charges and atomic dipoles
    subroutine gradient_ec_dipoles(error)
       type(error_type), allocatable, intent(out) :: error
       call gradient_case(1, 2, error, ec_order=1)
+      if (.not. allocated(error)) call gradient_case(1, 2, error, ec_order=1, pc_plus_response=.false.)
    end subroutine gradient_ec_dipoles
 
    !> Cartesian gradient with fitted tail charges, dipoles and quadrupoles
    subroutine gradient_ec_quadrupoles(error)
       type(error_type), allocatable, intent(out) :: error
       call gradient_case(1, 2, error, ec_order=2)
+      if (.not. allocated(error)) call gradient_case(1, 2, error, ec_order=2, pc_plus_response=.false.)
    end subroutine gradient_ec_quadrupoles
 
    subroutine gradient_drism_cartesian(error)
@@ -1234,12 +1720,13 @@ contains
    !> Molecular cases use a smaller grid, one deformation and one FD step.
    !> EC multipole tails (ec_order > 0) check PC+ only, with one deformation and one FD step: the
    !> corrections and the translation do not touch the multipole terms and are covered by the charge-only case
-   subroutine gradient_case(kind, mode, error, drism, ec_order)
+   subroutine gradient_case(kind, mode, error, drism, ec_order, pc_plus_response)
       integer, intent(in) :: kind, mode
       type(error_type), allocatable, intent(out) :: error
       logical, intent(in), optional :: drism
       !> EC tail multipole order of mode 2; charges by default
       integer, intent(in), optional :: ec_order
+      logical, intent(in), optional :: pc_plus_response
       type(moist_error), allocatable :: err
       type(moist_context_type), target :: ctx
       type(solvent_vv_type) :: solvent
@@ -1259,7 +1746,7 @@ contains
       real(wp) :: e0, e1, dot, fd, eps, max_error
       real(wp) :: ep(size(corrections)), em(size(corrections)), dots(2, size(corrections))
       integer :: ic, ic0, ref, nref, direction, istep, nstep, ndirection, fd_evaluations, nrad, degree
-      logical :: compact, multipole
+      logical :: compact, multipole, post_scf
 
       call new_context(ctx, nthreads=2, verbosity=0)
       max_error = 0.0_wp
@@ -1271,7 +1758,9 @@ contains
       if (present(ec_order)) multipole = ec_order > 0
       nstep = merge(1, size(steps), compact .or. multipole)
       ndirection = merge(1, 2, compact .or. multipole)
-      ic0 = merge(size(corrections), 1, multipole)
+      post_scf = .false.
+      if (present(pc_plus_response)) post_scf = .not. pc_plus_response
+      ic0 = merge(size(corrections), 1, multipole .or. post_scf)
       nrad = merge(18, 36, compact)
       degree = merge(7, 11, compact)
       do ref = 1, nref
@@ -1282,7 +1771,7 @@ contains
                flush (output_unit)
             end if
             call host_model(ctx, trim(corrections(ic)), mode, model, solvent, err, drism=drism, &
-               & reuse_bulk=.true., ec_order=ec_order)
+               & reuse_bulk=.true., ec_order=ec_order, pc_plus_response=pc_plus_response)
             if (.not. allocated(err)) call solvent%potential%sites(sites, err)
             call check_moist_error(error, err)
             if (allocated(error)) return
@@ -1431,7 +1920,7 @@ contains
          call model%thermodynamics(thermo, err)
          do k = ic0, size(corrections)
             if (allocated(err)) exit
-            call thermo%corrected_energy(corrections(k), energies(k), err)
+            call thermo%corrected_energy(merge("none", corrections(k), post_scf), energies(k), err)
          end do
          call check_moist_error(error, err)
          if (allocated(error)) return
@@ -1567,7 +2056,7 @@ contains
    end subroutine aux_unlent
 
    !> KH solves without and with the preconditioner on synthetic tables: same energy and t;
-   !> the response afterwards is the same and does not use it; new tables at the same
+   !> test the response with and without explicitly lending it again. New tables at the same
    !> geometry reuse it; HYBRID lends it to its Newton stage; a solve stopped early returns
    !> it for the next one
    !>
@@ -1584,7 +2073,7 @@ contains
       type(uv3d_susceptibility_type) :: response
       type(lattice_source_type) :: source
       type(uv3d_aux_preconditioner_type) :: precond
-      type(uv3d_problem_type) :: plain, pre, hybrid
+      type(uv3d_problem_type) :: plain, pre, hybrid, near_root
       type(model_moz_3d_parameters_type) :: params
       type(moist_model_moz_solver_statistics_type) :: stats_plain, stats_pre
       type(uv3d_aux_statistics_type) :: aux, before
@@ -1610,6 +2099,7 @@ contains
       params%tolerance = 1.0e-12_wp
       params%solver%name = "JFNK"
       params%solver%jfnk%restart = 20
+      params%jvp_tol = 1.0e-3_wp
       call new_uv3d_problem(plain, ctx, grid, response, sr, lr, uk, [0.01_wp, 0.014_wp], beta, params, err)
       if (.not. allocated(err)) call plain%solve(params%tolerance, params%maxiter, converged, rmse, n_plain, err)
       call check_moist_error(error, err)
@@ -1617,7 +2107,29 @@ contains
       call check(error, converged, more="unpreconditioned solve did not converge")
       if (allocated(error)) return
       stats_plain = plain%solver%get_statistics()
+      call check(error, plain%work%maps > 0 .and. plain%work%cache_hits > 0 .and. plain%work%full_jvp > 0 .and. &
+         & plain%work%full_jvp + plain%work%relaxed_jvp == stats_plain%njvp, more="incorrect residual or product counts")
+      if (allocated(error)) return
+      if (kind == 1) then
+         call check(error, plain%work%relaxed_jvp == 0, more="Cartesian products counted as relaxed")
+      else
+         call check(error, plain%work%relaxed_jvp > 0, more="no early molecular products used the relaxed plan")
+      end if
+      if (allocated(error)) return
 
+      if (kind == 2) then
+         ! Start below the switch threshold. A one-step delay would use
+         ! relaxed transforms for the very first Krylov solve here.
+         call new_uv3d_problem(near_root, ctx, grid, response, sr, lr, uk, [0.01_wp, 0.014_wp], beta, params, err)
+         if (.not. allocated(err)) call near_root%solve(params%tolerance, params%maxiter, converged, rmse, n_pre, err, &
+            & guess=plain%tr + 1.0e-6_wp)
+         call check_moist_error(error, err)
+         if (allocated(error)) return
+         call check(error, converged .and. near_root%work%relaxed_jvp == 0 .and. near_root%work%full_jvp > 0, &
+            & more="a small initial residual must select full products immediately")
+         if (allocated(error)) return
+      end if
+      params%jvp_tol = 0.0_wp
       params%precond = "cartesian-aux"
       call new_uv3d_problem(pre, ctx, grid, response, sr, lr, uk, [0.01_wp, 0.014_wp], beta, params, err)
       call check_moist_error(error, err)
@@ -1637,6 +2149,9 @@ contains
       call check(error, converged, more="preconditioned solve did not converge")
       if (allocated(error)) return
       stats_pre = pre%solver%get_statistics()
+      call check(error, pre%work%relaxed_jvp == 0 .and. pre%work%full_jvp == stats_pre%njvp, &
+         & more="jvp_tol = 0 must disable all relaxed products")
+      if (allocated(error)) return
       aux = precond%statistics()
       call check(error, aux%napply > 0 .and. sum(aux%nfallback) == 0 .and. .not. precond%attached(), &
          & more="preconditioner not used, fell back, or still lent")
@@ -1672,6 +2187,38 @@ contains
       call check(error, aux%napply == before%napply .and. .not. precond%attached(), &
          & more="the response used the preconditioner")
       if (allocated(error)) return
+
+      ! A fresh adjoint must use the lent transpose operator and return it detached.
+      deallocate (lam_pre)
+      before = aux
+      call pre%response(0.04_wp, 1.0e-11_wp, wr_pre, wl_pre, wk_pre, lam_pre, err, precond=precond)
+      call check_moist_error(error, err)
+      if (allocated(error)) return
+      aux = precond%statistics()
+      call check(error, aux%napply > before%napply .and. .not. precond%attached() .and. &
+         & pre%work%adjoint_krylov > 0 .and. pre%work%adjoint_products >= pre%work%adjoint_krylov, &
+         & more="missing preconditioned transpose work or preconditioner still attached")
+      if (allocated(error)) return
+      call check(error, maxval(abs(lam_pre - lam_plain)) <= 1.0e-7_wp*max(1.0_wp, maxval(abs(lam_plain))) .and. &
+         & maxval(abs(wr_pre - wr_plain)) <= 1.0e-7_wp*max(1.0_wp, maxval(abs(wr_plain))) .and. &
+         & maxval(abs(wl_pre - wl_plain)) <= 1.0e-7_wp*max(1.0_wp, maxval(abs(wl_plain))) .and. &
+         & maxval(abs(wk_pre - wk_plain)) <= 1.0e-7_wp*max(1.0_wp, maxval(abs(wk_plain))), &
+         & more="preconditioned adjoint or response differs from the reference")
+      if (allocated(error)) return
+
+      ! Cartesian solves have no FP32 transpose cycle, with or without a guess.
+      ! The same multiplier should pass the initial residual check on reuse.
+      if (kind == 1) then
+         call check(error, pre%work%adjoint_single_jvp == 0 .and. pre%work%adjoint_precision_retries == 0, &
+            & more="Cartesian adjoint attempted an FP32 cycle")
+         if (allocated(error)) return
+         call pre%response(0.04_wp, 1.0e-11_wp, wr_pre, wl_pre, wk_pre, lam_pre, err, precond=precond)
+         call check_moist_error(error, err)
+         if (allocated(error)) return
+         call check(error, pre%work%adjoint_krylov == 0 .and. pre%work%adjoint_products == 1 .and. &
+            & .not. precond%attached(), more="Cartesian adjoint did not reuse the converged multiplier")
+         if (allocated(error)) return
+      end if
 
       ! New tables at the same geometry, as in an SCF cycle: the same preconditioner serves
       sr = 1.2_wp*sr
@@ -1746,18 +2293,26 @@ contains
       type(moist_math_grid_3d_molecular_type) :: grid
       type(moist_math_grid_atomic_recipe_type) :: recipe
       type(structure_type) :: mol, moved
-      real(wp) :: energy(2), moved_energy(2)
+      type(coupling_type), pointer :: coupling
+      type(response_type) :: response
+      real(wp) :: energy(4), moved_energy(4), grad(3, 3, 4), hnc_energy(2)
       character(len=200) :: line
-      integer :: variant, unit, stat, napply, pos, nreport, nused
+      integer :: variant, unit, stat, napply, pos, nreport, nused, nguess, npse3, nskip
 
       open (newunit=unit, status="scratch", action="readwrite")
       call new_context(ctx, nthreads=2, verbosity=4, unit=unit)
-      do variant = 1, 2
-         if (variant == 1) then
+      ! Independent initialization and preconditioning, with a shared fixed solvent.
+      do variant = 1, 4
+         select case (variant)
+         case (1)
             call host_model(ctx, "none", 3, model, solvent, err, reuse_bulk=.true.)
-         else
-            call host_model(ctx, "none", 3, model, solvent, err, reuse_bulk=.true., aux_n=16)
-         end if
+         case (2)
+            call host_model(ctx, "none", 3, model, solvent, err, reuse_bulk=.true., aux_n=16, aux_guess="auto")
+         case (3)
+            call host_model(ctx, "none", 3, model, solvent, err, reuse_bulk=.true., aux_guess="on")
+         case default
+            call host_model(ctx, "none", 3, model, solvent, err, reuse_bulk=.true., aux_n=16, aux_guess="off")
+         end select
          if (.not. allocated(err)) then
             mol = solvent%structure()
             call get_qc_handymod_recipe(recipe, err, nrad=18, degree=7, rmax=6.0_wp)
@@ -1772,6 +2327,13 @@ contains
             call model%update(mol, err)
          end if
          if (.not. allocated(err)) call host_energy(model, [0.0_wp], .false., energy(variant), err)
+         if (.not. allocated(err)) then
+            grad(:, :, variant) = 0.0_wp
+            call model%new_coupling(coupling, err)
+            if (.not. allocated(err)) call model%prepare_gradient(coupling, err)
+            if (.not. allocated(err)) call model%get_gradient(coupling, response, grad(:, :, variant), err)
+            call model%release_coupling(coupling)
+         end if
          ! A geometry update drops the problem and its preconditioner; both are built again
          if (.not. allocated(err)) then
             moved = mol
@@ -1782,18 +2344,42 @@ contains
          call check_moist_error(error, err)
          if (allocated(error)) return
       end do
-      call check(error, energy(2), energy(1), rel=.true., thr=1.0e-8_wp, more="energies differ with cartesian-aux")
+      do variant = 2, 4
+         call check(error, energy(variant), energy(1), rel=.true., thr=1.0e-8_wp, more="auxiliary start or solve energy")
+         if (allocated(error)) return
+         call check(error, maxval(abs(grad(:, :, variant) - grad(:, :, 1))), 0.0_wp, &
+            & thr=1.0e-7_wp*max(1.0_wp, maxval(abs(grad(:, :, 1)))), more="auxiliary start or solve gradient")
+         if (allocated(error)) return
+         call check(error, moved_energy(variant), moved_energy(1), rel=.true., thr=1.0e-8_wp, &
+            & more="auxiliary start or solve after a geometry update")
+         if (allocated(error)) return
+      end do
+      ! The 32^3 Cartesian target takes a 16^3 standalone PSE3 start for
+      ! ramped HNC. Without ramping it must skip the auxiliary solve.
+      do variant = 1, 2
+         call host_model(ctx, "none", 3, model, solvent, err, reuse_bulk=.true., aux_guess="on", hnc_ramp=variant == 1)
+         if (.not. allocated(err)) call host_energy(model, [0.0_wp], .false., hnc_energy(variant), err)
+         call check_moist_error(error, err)
+         if (allocated(error)) return
+      end do
+      call check(error, hnc_energy(1), hnc_energy(2), rel=.true., thr=1.0e-8_wp, more="Cartesian HNC warm and cold energies")
       if (allocated(error)) return
-      call check(error, moved_energy(2), moved_energy(1), rel=.true., thr=1.0e-8_wp, &
-         & more="energies differ with cartesian-aux after a geometry update")
-      if (allocated(error)) return
-      ! Each preconditioned solve reports its applications
+      ! Two target solves and one adjoint with preconditioning per enabled variant.
+      npse3 = 0
+      nskip = 0
+      nguess = 0
       nreport = 0
       nused = 0
       rewind (unit)
       do
          read (unit, "(a)", iostat=stat) line
          if (stat /= 0) exit
+         if (index(line, "Auxiliary guess 16^3 KH") > 0) nguess = nguess + 1
+         if (index(line, "Auxiliary guess 16^3 PSE3") > 0) npse3 = npse3 + 1
+         if (index(line, "Skipping auxiliary guess for HNC") > 0) nskip = nskip + 1
+         call check(error, index(line, "Auxiliary guess failed") == 0 .and. index(line, "did not converge") == 0, &
+            & more=trim(line))
+         if (allocated(error)) return
          pos = index(line, "Preconditioner applies")
          if (pos == 0) cycle
          nreport = nreport + 1
@@ -1803,7 +2389,11 @@ contains
       end do
       call ctx%delete()
       close (unit)
-      call check(error, nreport == 2 .and. nused == 2, more="two preconditioned solves must report their applications")
+      call check(error, npse3 == 1 .and. nskip == 1, more="HNC must use PSE3 only with ramping")
+      if (allocated(error)) return
+      call check(error, nguess == 4, more="only auto with preconditioning and standalone on should build guesses")
+      if (allocated(error)) return
+      call check(error, nreport == 6 .and. nused == 6, more="incorrect primal or adjoint preconditioner use")
    end subroutine aux_model
 
 end module test_moz_3d_response

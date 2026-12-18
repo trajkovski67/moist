@@ -45,6 +45,8 @@ module moist_math_grid_radial_mapping
    public :: new_handymod_mapping
    public :: moist_math_grid_radial_mapping_knowles_type
    public :: new_knowles_mapping
+   public :: moist_math_grid_radial_mapping_stretched_type
+   public :: new_stretched_mapping
 
    !> Abstract radial mapping
    type, abstract :: moist_math_grid_radial_mapping_type
@@ -169,6 +171,28 @@ module moist_math_grid_radial_mapping
       !> Nodes and dr weights
       procedure :: transform => knowles_transform
    end type moist_math_grid_radial_mapping_knowles_type
+
+   !> Smooth two-zone stretched finite mapping onto [rmin, rmax]
+   !>
+   !> Integrates spacing profile g(t) = (1+ratio)/2 + (ratio-1)/2 * tanh((t - transition)/width)
+   !> for t = (1 + x)/2 in [0, 1]; C-infinity everywhere with bounded positive Jacobian
+   type, extends(moist_math_grid_radial_mapping_type) :: moist_math_grid_radial_mapping_stretched_type
+      !> Lower radius in bohr
+      real(wp) :: rmin = 0.0_wp
+      !> Upper radius in bohr
+      real(wp) :: rmax = 24.0_wp
+      !> Outer-to-inner spacing ratio (> 0; 1 recovers linear)
+      real(wp) :: ratio = 2.5_wp
+      !> Normalized transition point in (0, 1)
+      real(wp) :: transition = 0.55_wp
+      !> Dimensionless transition half-width (> 0)
+      real(wp) :: width = 0.12_wp
+   contains
+      !> Forward map
+      procedure :: map => stretched_map
+      !> Nodes and dr weights
+      procedure :: transform => stretched_transform
+   end type moist_math_grid_radial_mapping_stretched_type
 
 contains
 
@@ -835,5 +859,170 @@ contains
 
       call check_mapping_output(r, w, "Knowles mapping", error)
    end subroutine knowles_transform
+
+   !> Overflow-free log(cosh(z)) = |z| + log((1 + exp(-2*|z|))/2)
+   !>
+   !> @param[in] z  Real argument
+   pure function stable_logcosh(z) result(val)
+      !> Real argument
+      real(wp), intent(in) :: z
+      !> log(cosh(z))
+      real(wp) :: val
+      real(wp) :: az
+      az = abs(z)
+      val = az + log(0.5_wp*(1.0_wp + exp(-2.0_wp*az)))
+   end function stable_logcosh
+
+   !> Antiderivative G(t) = int_0^t g(s) ds of the two-zone spacing profile
+   !>
+   !> @param[in] ratio       Outer-to-inner spacing ratio
+   !> @param[in] transition  Normalized transition point in (0, 1)
+   !> @param[in] width       Transition half-width (> 0)
+   !> @param[in] t           Normalized coordinate in [0, 1]
+   pure function stretched_antideriv(ratio, transition, width, t) result(val)
+      !> Outer-to-inner spacing ratio
+      real(wp), intent(in) :: ratio
+      !> Normalized transition point
+      real(wp), intent(in) :: transition
+      !> Transition half-width
+      real(wp), intent(in) :: width
+      !> Normalized coordinate
+      real(wp), intent(in) :: t
+      !> Unnormalized integral G(t)
+      real(wp) :: val
+      val = 0.5_wp*(1.0_wp + ratio)*t + 0.5_wp*(ratio - 1.0_wp)*width* &
+         & (stable_logcosh((t - transition)/width) - stable_logcosh(-transition/width))
+   end function stretched_antideriv
+
+   !> Create a smooth two-zone stretched mapping onto [rmin, rmax]
+   !>
+   !> @param[out] mapping     New mapping
+   !> @param[in]  rmin        Lower radius in bohr, finite, >= 0
+   !> @param[in]  rmax        Upper radius in bohr, finite, > rmin
+   !> @param[in]  ratio       Outer-to-inner spacing ratio, finite, > 0
+   !> @param[in]  transition  Normalized transition point, finite, in (0, 1)
+   !> @param[in]  width       Transition half-width, finite, > 0
+   !> @param[out] error       Set on invalid parameters
+   subroutine new_stretched_mapping(mapping, rmin, rmax, ratio, transition, width, error)
+      !> New mapping
+      type(moist_math_grid_radial_mapping_stretched_type), intent(out) :: mapping
+      !> Lower radius in bohr
+      real(wp), intent(in) :: rmin
+      !> Upper radius in bohr
+      real(wp), intent(in) :: rmax
+      !> Outer-to-inner spacing ratio
+      real(wp), intent(in) :: ratio
+      !> Normalized transition point
+      real(wp), intent(in) :: transition
+      !> Transition half-width
+      real(wp), intent(in) :: width
+      !> Error handling
+      type(error_type), allocatable, intent(out) :: error
+      real(wp) :: norm
+
+      if (.not. all(ieee_is_finite([rmin, rmax, ratio, transition, width]))) then
+         call fatal_error(error, "Stretched mapping: parameters must be finite")
+         return
+      end if
+      if (rmin < 0.0_wp .or. rmax <= rmin) then
+         call fatal_error(error, "Stretched mapping: require 0 <= rmin < rmax")
+         return
+      end if
+      if (ratio <= 0.0_wp) then
+         call fatal_error(error, "Stretched mapping: ratio must be positive")
+         return
+      end if
+      if (transition <= 0.0_wp .or. transition >= 1.0_wp) then
+         call fatal_error(error, "Stretched mapping: transition must lie in (0, 1)")
+         return
+      end if
+      if (width <= 0.0_wp) then
+         call fatal_error(error, "Stretched mapping: width must be positive")
+         return
+      end if
+      norm = stretched_antideriv(ratio, transition, width, 1.0_wp)
+      if (.not. ieee_is_finite(norm) .or. norm <= 0.0_wp) then
+         call fatal_error(error, "Stretched mapping: invalid normalization")
+         return
+      end if
+      mapping%rmin = rmin
+      mapping%rmax = rmax
+      mapping%ratio = ratio
+      mapping%transition = transition
+      mapping%width = width
+   end subroutine new_stretched_mapping
+
+   !> Forward smooth two-zone map onto [rmin, rmax]
+   !>
+   !> @param[in] self  Mapping instance
+   !> @param[in] z     Atomic number (unused)
+   !> @param[in] x     Reference node on [-1, 1]
+   pure function stretched_map(self, z, x) result(r)
+      !> Mapping instance
+      class(moist_math_grid_radial_mapping_stretched_type), intent(in) :: self
+      !> Atomic number (unused)
+      integer, intent(in) :: z
+      !> Reference node
+      real(wp), intent(in) :: x
+      !> Radius (bohr); NaN outside [-1, 1]
+      real(wp) :: r
+      real(wp) :: t, norm
+
+      if (.not. ieee_is_finite(x)) then
+         r = ieee_value(r, ieee_quiet_nan)
+         return
+      end if
+      if (x < -1.0_wp .or. x > 1.0_wp) then
+         r = ieee_value(r, ieee_quiet_nan)
+         return
+      end if
+      norm = stretched_antideriv(self%ratio, self%transition, self%width, 1.0_wp)
+      t = 0.5_wp*(1.0_wp + x)
+      r = self%rmin + (self%rmax - self%rmin)* &
+         & stretched_antideriv(self%ratio, self%transition, self%width, t)/norm
+   end function stretched_map
+
+   !> Map reference nodes and dx weights via smooth two-zone stretched mapping
+   !>
+   !> @param[in]  self   Mapping instance
+   !> @param[in]  z      Atomic number (unused)
+   !> @param[in]  x_ref  Reference nodes on [-1, 1], shape (n)
+   !> @param[in]  w_ref  Reference dx weights, shape (n)
+   !> @param[out] r      Radii in bohr, shape (n)
+   !> @param[out] w      Radial dr weights in bohr, shape (n)
+   !> @param[out] error  Set on invalid input or non-finite output
+   subroutine stretched_transform(self, z, x_ref, w_ref, r, w, error)
+      !> Mapping instance
+      class(moist_math_grid_radial_mapping_stretched_type), intent(in) :: self
+      !> Atomic number (unused)
+      integer, intent(in) :: z
+      !> Reference nodes
+      real(wp), intent(in) :: x_ref(:)
+      !> Reference dx weights
+      real(wp), intent(in) :: w_ref(:)
+      !> Radii (bohr)
+      real(wp), allocatable, intent(out) :: r(:)
+      !> Radial dr weights (bohr)
+      real(wp), allocatable, intent(out) :: w(:)
+      !> Error handling
+      type(error_type), allocatable, intent(out) :: error
+      integer :: i
+      real(wp) :: span, t, g, drdx, norm
+
+      call check_mapping_input(x_ref, w_ref, "Stretched mapping", r, w, error)
+      if (allocated(error)) return
+      norm = stretched_antideriv(self%ratio, self%transition, self%width, 1.0_wp)
+      span = self%rmax - self%rmin
+      do i = 1, size(x_ref)
+         t = 0.5_wp*(1.0_wp + x_ref(i))
+         r(i) = self%rmin + span* &
+            & stretched_antideriv(self%ratio, self%transition, self%width, t)/norm
+         g = 0.5_wp*(1.0_wp + self%ratio) + &
+            & 0.5_wp*(self%ratio - 1.0_wp)*tanh((t - self%transition)/self%width)
+         drdx = 0.5_wp*span*g/norm
+         w(i) = w_ref(i)*abs(drdx)
+      end do
+      call check_mapping_output(r, w, "Stretched mapping", error)
+   end subroutine stretched_transform
 
 end module moist_math_grid_radial_mapping

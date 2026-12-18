@@ -14,7 +14,7 @@ module moist_math_blas_level2
 
    !> Matrix-vector product on a row block of complete matrix storage
    interface wrap_gemv_rows
-      module procedure :: wrap_dgemv_rows
+      module procedure :: wrap_sgemv_rows, wrap_dgemv_rows
    end interface wrap_gemv_rows
 
    !> Performs the rank 1 operation
@@ -479,6 +479,33 @@ contains
       call blas_ger(m, n, a, xvec, incx, yvec, incy, amat, lda)
    end subroutine wrap_dger
 
+   !> Row-block product in single precision with the original leading dimension
+   pure subroutine wrap_sgemv_rows(amat, first, count, xvec, yvec, alpha, beta, trans)
+      real(sp), intent(in), contiguous :: amat(:, :)
+      integer, intent(in) :: first, count
+      real(sp), intent(in), contiguous :: xvec(:)
+      real(sp), intent(inout), contiguous :: yvec(:)
+      real(sp), intent(in) :: alpha, beta
+      character(len=1), intent(in) :: trans
+
+      call sgemv_rows_storage(size(amat, 1), size(amat, 2), amat, first, count, &
+         & xvec, yvec, alpha, beta, trans)
+   end subroutine wrap_sgemv_rows
+
+   !> Explicit shape permits sequence association starting at amat(first, 1).
+   pure subroutine sgemv_rows_storage(lda, ncol, amat, first, count, xvec, yvec, alpha, beta, trans)
+      integer, intent(in) :: lda, ncol, first, count
+      real(sp), intent(in) :: amat(lda, ncol)
+      real(sp), contiguous, intent(in) :: xvec(:)
+      real(sp), contiguous, intent(inout) :: yvec(:)
+      real(sp), intent(in) :: alpha, beta
+      character(len=1), intent(in) :: trans
+
+      if (count == 0 .or. ncol == 0) return
+      call sgemv(trans, int(count, blas_ik), int(ncol, blas_ik), alpha, amat(first, 1), &
+         & int(lda, blas_ik), xvec, 1_blas_ik, beta, yvec, 1_blas_ik)
+   end subroutine sgemv_rows_storage
+
    !> Row-block product y = alpha*op(A(first:first+count-1, :))*x + beta*y without packing the block
    !>
    !> @param[in]    amat   complete matrix (nrow, ncol)
@@ -523,9 +550,10 @@ contains
       !> Physical dimensions and requested row block.
       integer, intent(in) :: lda, ncol, first, count
       !> Explicit shape permits sequence association starting at an array element.
-      real(dp), intent(in) :: amat(lda, ncol), xvec(:)
+      real(dp), intent(in) :: amat(lda, ncol)
+      real(dp), contiguous, intent(in) :: xvec(:)
       !> Destination vector.
-      real(dp), intent(inout) :: yvec(:)
+      real(dp), contiguous, intent(inout) :: yvec(:)
       !> BLAS scales.
       real(dp), intent(in) :: alpha, beta
       !> Transpose selector, 'N' or 'T'.

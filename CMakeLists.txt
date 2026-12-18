@@ -99,7 +99,7 @@ add_library(moist_fft OBJECT
 )
 target_include_directories(moist_fft PUBLIC "${_fft_dir}")
 
-# Double precision only: the precision sources once, without FINUFFT_SINGLE
+# Compile only the precision-dependent kernels twice. The interfaces and FFT backend are shared.
 set(FINUFFT_PRECISION_SOURCES
   "${_finufft_dir}/src/makeplan.cpp"
   "${_finufft_dir}/src/setpts.cpp"
@@ -120,12 +120,14 @@ add_library(finufft OBJECT ${FINUFFT_PRECISION_SOURCES}
   "${_finufft_dir}/src/utils.cpp"
   "${_finufft_dir}/fortran/finufftfort.cpp"
 )
-foreach(tgt finufft_common finufft)
+add_library(finufft_single OBJECT ${FINUFFT_PRECISION_SOURCES})
+target_compile_definitions(finufft_single PRIVATE FINUFFT_SINGLE)
+foreach(tgt finufft_common finufft finufft_single)
   target_include_directories(${tgt} PRIVATE
     "${_finufft_dir}/include" "${_fft_dir}/xsimd/include" "${_fft_dir}")
   target_compile_definitions(${tgt} PRIVATE FINUFFT_USE_DUCC0)
 endforeach()
-foreach(tgt moist_fft finufft_common finufft)
+foreach(tgt moist_fft finufft_common finufft finufft_single)
   target_link_libraries(${tgt} PUBLIC Threads::Threads)
   if(MOIST_OPENMP)
     target_link_libraries(${tgt} PUBLIC OpenMP::OpenMP_CXX)
@@ -217,6 +219,16 @@ else()
   set_source_files_properties(${moist_data_srcs} PROPERTIES COMPILE_OPTIONS -O0)
 endif()
 
+# Track the Fortran INCLUDE files shared by the two precisions.
+set(_grid3d "${CMAKE_CURRENT_SOURCE_DIR}/src/moist/math/grid/3d")
+set(_moz "${CMAKE_CURRENT_SOURCE_DIR}/src/moist/model/moz")
+set_property(SOURCE "${_grid3d}/molecular.f90" APPEND PROPERTY OBJECT_DEPENDS
+  "${_grid3d}/packed_forward.inc" "${_grid3d}/packed_backward.inc")
+set_property(SOURCE "${_moz}/3d/preconditioner/krylov.f90" APPEND PROPERTY OBJECT_DEPENDS
+  "${_moz}/3d/preconditioner/krylov.inc")
+set_property(SOURCE "${_moz}/solver/jfnk/kernels.f90" APPEND PROPERTY OBJECT_DEPENDS
+  "${_moz}/solver/jfnk/kernels.inc")
+
 add_library(moist ${moist_srcs})
 set_target_properties(moist PROPERTIES
   VERSION "${PROJECT_VERSION}"
@@ -236,8 +248,10 @@ else()
 endif()
 
 if(CMAKE_Fortran_COMPILER_ID STREQUAL "GNU")
+  # OpenMP::OpenMP_Fortran already enables SIMD. In a serial build,
+  # -fopenmp-simd also activates !$ lines that call the OpenMP runtime.
   target_compile_options(moist PRIVATE
-    "$<$<COMPILE_LANGUAGE:Fortran>:-ffree-line-length-none;-fbacktrace;-fopenmp-simd>")
+    "$<$<COMPILE_LANGUAGE:Fortran>:-ffree-line-length-none;-fbacktrace>")
   # GCC 14+ heap trampolines; never libgcc_eh, whose unwinder aborts C++ exceptions
   find_library(MOIST_LIBHEAPT_W NAMES heapt_w
     HINTS ${CMAKE_Fortran_IMPLICIT_LINK_DIRECTORIES})
@@ -262,7 +276,7 @@ target_link_libraries(moist PUBLIC
   BLAS::BLAS
 )
 # PRIVATE keeps the C++ include directories off moist's consumers
-target_link_libraries(moist PRIVATE moist_fft finufft finufft_common)
+target_link_libraries(moist PRIVATE moist_fft finufft finufft_single finufft_common)
 target_link_libraries(moist PRIVATE moist_msym moist_libmsym)
 if(UNIX)
   target_link_libraries(moist PRIVATE m)
@@ -459,7 +473,7 @@ if(MOIST_TESTS)
     copy_points copy_duplicates copy_mixed copy_tolerance
     points_molecular points_affine points_refinement points_uncovered
     points_threads points_check_only points_duplicates points_extrapolation
-    deposit_constants deposit_linear deposit_adjoint deposit_empty
+    deposit_constants deposit_linear deposit_adjoint deposit_three deposit_empty
     deposit_nan_weight deposit_zero_weight deposit_negative_weight deposit_small_box
     deposit_zero_cells deposit_zero_side deposit_other_points deposit_threads)
   set(moist_test_selected_moz_checkpoint
@@ -474,6 +488,7 @@ if(MOIST_TESTS)
   set(moist_test_selected_moz_drism parameters correction_reference rotation dielectric_limits native_products charge_moment bulk_state model_selection)
   set(moist_test_selected_moz_1d_gradient intramolecular equation_geometry problem_geometry gradient_fixed gradient_host gradient_drism_fixed gradient_drism_host)
   set(moist_test_selected_moz_3d_response equation_cartesian equation_molecular tables_cartesian tables_molecular tables_weighted_cartesian tables_weighted_molecular
+    single_cycle_reuse
     scf_tables_cartesian scf_tables_molecular scf_fallback scf_host cold_guesses
     host_charges host_field host_field_dipoles host_field_quadrupoles fixed_terms geometry_cartesian geometry_molecular
     gradient_cartesian gradient_charges gradient_molecular gradient_ec gradient_ec_dipoles gradient_ec_quadrupoles
@@ -481,7 +496,7 @@ if(MOIST_TESTS)
     aux_cartesian aux_molecular aux_model aux_unlent)
   set(moist_test_selected_math_grid_3d_transform_adjoint optional_derivatives cartesian_even cartesian_odd molecular_type12 molecular_type3
     geometry_cartesian geometry_type12 geometry_type3)
-  set(moist_test_selected_moz_3d_preconditioner krylov_dense krylov_flexible krylov_bounded krylov_identity krylov_breakdown krylov_rejected dense_direct dense_nested identity_derivative unseen_modes fallback size_cap
+  set(moist_test_selected_moz_3d_preconditioner krylov_dense krylov_flexible krylov_bounded krylov_identity krylov_breakdown krylov_rejected krylov_subnormal dense_direct dense_nested direct_2to1_cartesian identity_derivative unseen_modes fallback size_cap
     refused_odd_cells refused_coarse_size refused_inner_steps refused_inner_rtol refused_negative_weight refused_no_modes refused_unbuilt_grid)
   set(moist_test_selected_moz_3d_uv
     parameters susceptibility_cartesian susceptibility_molecular susceptibility_refusals
@@ -503,7 +518,8 @@ if(MOIST_TESTS)
     factory parameters_file rms_residual picard_update diis_extrapolation diis_convergence diis_stages
     diis_divergence_restart adjoint_solve adjoint_failures jfnk_nonlinear
     adjoint_shared_workspace adjoint_owner_controls adjoint_workspace_recovery
-    jfnk_preconditioner jfnk_flexible jfnk_flexible_not_ready jfnk_flexible_rank jfnk_flexible_restart adjoint_flexible jfnk_line_search jfnk_forcing jfnk_deflation
+    jfnk_preconditioner jfnk_flexible jfnk_single_retry jfnk_single_workspace jfnk_single_kernels
+    jfnk_flexible_not_ready jfnk_flexible_rank jfnk_flexible_restart adjoint_flexible jfnk_line_search jfnk_forcing jfnk_deflation
     jfnk_deflation_warnings jfnk_recycle_warnings jfnk_stage_summary
     jfnk_exact_newton jfnk_exact_required jfnk_validate
     hybrid_switch hybrid_convergence hybrid_lifecycle solver_failures jfnk_callback_errors
@@ -577,6 +593,13 @@ if(MOIST_TESTS)
     else()
       add_test(NAME ${suite} COMMAND moist-tester ${suite})
       set(runs ${suite})
+    endif()
+    if(suite STREQUAL "math_grid_3d_nufft")
+      # ducc0 reads its thread environment once. Exercise the fallback in a fresh process.
+      add_test(NAME ${suite}_nested_threads COMMAND moist-tester ${suite} packed_real_batches)
+      set_tests_properties(${suite}_nested_threads PROPERTIES
+        ENVIRONMENT_MODIFICATION "DUCC0_NUM_THREADS=unset:;OMP_NUM_THREADS=set:4,2")
+      list(APPEND runs ${suite}_nested_threads)
     endif()
     # Serial BLAS: suites run their tests in an OpenMP parallel; meson runs suites
     # concurrently, so threaded BLAS (MKL on intel25, pthreaded OpenBLAS on the

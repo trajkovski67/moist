@@ -1,4 +1,4 @@
-// Modified for moist: double precision only, finufftf_* entry points removed
+// Modified for moist: retain the float guru interface only
 // ("moist patch"), see PROVENANCE.md
 // public header
 #include <finufft.h>
@@ -69,6 +69,48 @@ int finufft_destroy(finufft_plan p)
       return 1;
 
     delete reinterpret_cast<FINUFFT_PLAN_T<f64> *>(p);
+    return 0; // success
+  });
+}
+
+using f32  = float;
+using cf32 = const float;
+using c64  = std::complex<float>;
+
+int finufftf_makeplan(int type, int dim, ci64 *n_modes, int iflag, int ntrans, f32 tol,
+                     finufftf_plan *pp, const finufft_opts *opts) {
+  return safe_finufft_call([&]() -> int {
+    return finufft_makeplan_t<f32>(type, dim, n_modes, iflag, ntrans, tol,
+                                   reinterpret_cast<FINUFFT_PLAN_T<f32> **>(pp), opts);
+  });
+}
+
+int finufftf_setpts(finufftf_plan p, i64 nj, cf32 *xj, cf32 *yj, cf32 *zj, i64 nk, cf32 *s,
+                   cf32 *t, cf32 *u) {
+  return safe_finufft_call([&]() -> int {
+    return reinterpret_cast<FINUFFT_PLAN_T<f32> *>(p)->setpts(nj, xj, yj, zj, nk, s, t,
+                                                              u);
+  });
+}
+
+int finufftf_execute(finufftf_plan p, c64 *cj, c64 *fk) {
+  return safe_finufft_call([&]() -> int {
+    return reinterpret_cast<FINUFFT_PLAN_T<f32> *>(p)->execute(cj, fk);
+  });
+}
+int finufftf_execute_adjoint(finufftf_plan p, c64 *cj, c64 *fk) {
+  return safe_finufft_call([&]() -> int {
+    return reinterpret_cast<FINUFFT_PLAN_T<f32> *>(p)->execute_adjoint(cj, fk);
+  });
+}
+
+int finufftf_destroy(finufftf_plan p)
+{
+  return safe_finufft_call([&]() -> int {
+    if (!p) // nullptr ptr, so not a ptr to a plan, report error
+      return 1;
+
+    delete reinterpret_cast<FINUFFT_PLAN_T<f32> *>(p);
     return 0; // success
   });
 }

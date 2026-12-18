@@ -13,6 +13,7 @@
 # =============================================================================
 closure = "HNC"           # Closure: "KH", "PSE2", "PSE3", "PSE4", "HNC"
 correction = "none"       # Pressure correction: "none", "PC", "PC+"
+pc_plus_response = true   # false for post-SCF PC+ only (requires PC+ and an EC host field)
 finite_size = "none"       # Charge correction: "none", "huenenberger"
 susceptibility = "oz"     # Bulk response: "oz" reconstruction, "direct" transform,
                           # or "linear" interpolation
@@ -25,6 +26,7 @@ maxiter = 128              # Outer iterations per attempt; integer >= 1
 closure_ramp = true        # Cold starts: KH -> PSE2 -> PSE3 -> HNC up to the requested one
 closure_ramp_rmse = 1e-5   # Residual threshold to advance the ramp; > 0
 reuse_initial_guess = true # Reuse converged fields after fixed-geometry host updates
+aux_guess = "auto"         # Cartesian start. "auto" follows precond, "on" requests it independently, "off" skips it
 cold_guess = "cs0"         # "cs0": map c_s=0 through OZ; "ts0": start with t_s=0
 
 # =============================================================================
@@ -72,14 +74,27 @@ margin = 10.0            # Required minimum nucleus-to-face distance, bohr; >= 0
 
 # Radial part
 [grid.molecular.radial]
-npts = 50                # Radial shells per atom; integer >= 1
-mapping = "handymod"     # Shell placement on [0, rmax]: "handymod" or "linear" (even spacing)
-rmax = 10.0              # Outer radius, bohr; > 0, and > 2**handymod_exponent - 1 for handymod
-handymod_exponent = 2.0  # HandyMod exponent; > 0 (values below 1 are allowed)
+rule = "midpoint"            # Base rule on [-1, 1]: "midpoint", "chebyshev2", "gauss_legendre"
+mapping = "stretched"        # Shell map: "stretched", "knowles", "linear", "handymod", "becke"
+npts = 64                    # Radial shells per atom; integer >= 1
+rmax = 24.0                  # Outer radius, bohr; > 0 (upper cutoff for unbounded maps)
+stretched_ratio = 2.5        # Outer-to-inner radial spacing ratio; > 0 (stretched only)
+stretched_transition = 0.55  # Normalized transition point in (0, 1) (stretched only)
+stretched_width = 0.12       # Dimensionless transition width; > 0 (stretched only)
+# handymod_exponent = 2.0    # HandyMod exponent; > 0 (handymod only)
+# becke_radius_factor = 0.5  # Covalent-radius multiplier; > 0 (becke only, overridden by becke_scale)
+# knowles_k = 1.5            # Knowles exponent; > 0 (knowles only)
+# knowles_scale = 12.0       # Knowles radial scale, bohr; > 0 (knowles only)
 
 # Angular part
 [grid.molecular.angular]
-degree = 35              # Minimum Lebedev exactness degree; integer >= 0
+policy = "arc"                        # Shell policy: "arc", "constant", or "sector"
+edges = [1.2, 6.0, 12.0]              # Ascending radial band edges, bohr (arc/sector)
+spacing = [0.50, 0.36, 0.70, 1.45]    # Target arc spacing per band, bohr (arc only)
+min_points = 50                       # Per-shell floor (arc default). Omit for unrestricted fixed degrees.
+max_points = 2354                     # Per-shell cap (arc default). Omit for unrestricted fixed degrees.
+# degree = 35                         # Minimum Lebedev exactness degree (constant policy)
+# degrees = [17, 35, 59, 77]          # One degree per band for the three edges above (sector policy)
 
 # =============================================================================
 # 5. Checkpoints: persistent bulk and UV guesses
@@ -117,7 +132,7 @@ partition = "pvoronoi"   # "becke", "ssf", "pvoronoi"
 # Partition settings
 becke_k = 3              # Becke polynomial iterations; integer >= 1
 ssf_a = 0.64             # SSF switch half-width; 0 < value <= 1
-power_width = 1.0        # Power-Voronoi switch half-width, bohr^2; > 0
+power_width = 6.0        # Power-Voronoi switch half-width, bohr^2; > 0
 
 # Pruning settings
 weight_pruning_cutoff = 1e-14   # Absolute integration-weight cutoff, bohr^3; >= 0
@@ -126,7 +141,7 @@ partition_pruning_cutoff = 0.0  # Owner-partition cutoff; 0 <= value < 1
 # Settings for the non-uniform FFT (NUFFT)
 dr = 0.6                 # Reciprocal lattice's real-space spacing, bohr; > 0
 kbuffer = 2.0            # Reciprocal period margin, bohr; >= 0
-nufft_tolerance = 1e-6   # Requested FINUFFT relative tolerance; > 0
+nufft_tolerance = 1e-5   # Requested FINUFFT relative tolerance; > 0
 nufft_upsampfac = 0.0    # 0: automatic; otherwise > 1 (commonly 1.25 or 2.0)
 
 # --- Registered for file compatibility, but used only by the 1D UV model -------
@@ -199,7 +214,8 @@ eta_min = 1e-3           # Lower later forcing bound; (0,1), <= eta_max
 eta_max = 0.1            # Upper later forcing bound; (0,1)
 forcing_beta = 0.9       # Eisenstat-Walker forcing scale; (0,1]
 forcing_power = 2.0      # Eisenstat-Walker exponent; (1,2]
-use_exact_jvp = true     # Exact Jacobian-vector products; false: finite differences; true with cartesian-aux
+use_exact_jvp = true     # Analytic products, required by cartesian-aux. Set false for finite differences
+jvp_tol = 1e-3           # Early molecular type-1/2 products only. Use 0.0 for full grid accuracy throughout
 fd_eps = 0.0             # Finite-difference displacement; >= 0; 0: automatic
 
 # Linesearch/stepsize
@@ -211,10 +227,13 @@ line_search_expand_ratio = 0.25  # Merit fraction above which to extend step; [0
 alpha_max = 2.0                  # Longest Newton step; >= 1; 1 disables extension
 fallback_alpha = 0.25            # Initial Picard fallback step fraction; (0,1]
 precond = "none"                 # 3D UV preconditioner: "none" or "cartesian-aux"
-precond_aux_n = 64               # cartesian-aux: lattice cells per axis; even, >= 4
-precond_coarse_n = 32            # cartesian-aux: coarse lattice, precond_aux_n/2; precond_aux_n: none
-precond_inner_max_iter = 2       # cartesian-aux: Krylov steps per lattice solve; integer >= 1
-precond_inner_rtol = 0.1         # cartesian-aux: residual reduction of a lattice solve; (0,1)
+inner_precision = "fp32"         # Forward and adjoint FGMRES. "fp64" also forces double precision on both lattices
+aux_precision = "auto"           # Lattice products. "auto" selects "single" for inner rtol >= 1e-5, else "double"
+aux_verify = false               # Check each nontrivial correction in double precision
+precond_aux_n = 64               # Cells per axis for guess and preconditioner, even and >= 4 or 0 for automatic sizing
+precond_coarse_n = 32            # Half the fine size enables nesting, equal disables it, 0 follows the closure
+precond_inner_max_iter = 8       # cartesian-aux: Krylov steps per lattice solve; integer >= 1
+precond_inner_rtol = 0.005       # cartesian-aux: residual reduction of a lattice solve; (0,1)
 
 [solver.jfnk.adjoint]
 restart = 50             # Transpose GMRES restart length; integer >= 1

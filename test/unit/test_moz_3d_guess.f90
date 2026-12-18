@@ -322,13 +322,13 @@ contains
       type(moist_context_type), target :: ctx
       class(moist_math_grid_3d_type), allocatable :: grid
       type(uv3d_susceptibility_type) :: response
-      type(uv3d_problem_type), target :: problem
+      type(uv3d_problem_type), target :: problem, fresh
       type(uv3d_evaluator_type) :: evaluator
       type(model_moz_3d_parameters_type) :: params
-      real(wp), allocatable :: sr(:, :), lr(:, :), residual(:, :)
+      real(wp), allocatable :: sr(:, :), lr(:, :), residual(:, :), kh(:, :)
       complex(wp), allocatable :: uk(:, :)
       real(wp) :: rmse, reference
-      integer :: niter
+      integer :: niter, attempt, hits
       logical :: converged, feasible
       real(wp), parameter :: loose = 1.0e10_wp
 
@@ -356,12 +356,41 @@ contains
       if (allocated(error)) return
       evaluator%problem => problem
       allocate (residual, mold=problem%tr)
-      call evaluator%residual(problem%tr, residual, feasible, err)
-      call check_moist_error(error, err)
+      ! Reject a missing site column both before and after caching the HNC residual.
+      hits = problem%work%cache_hits
+      do attempt = 1, 2
+         call evaluator%residual(problem%tr, residual(:, :1), feasible, err)
+         call check(error, allocated(err) .and. .not. feasible, more="accepted a residual with a missing site")
+         if (allocated(error)) return
+         call evaluator%residual(problem%tr, residual, feasible, err)
+         call check_moist_error(error, err)
+         if (allocated(error)) return
+      end do
+      call check(error, problem%work%cache_hits == hits + 1, more="invalid output disrupted the residual cache")
       if (allocated(error)) return
       reference = sqrt(sum(residual**2)/real(size(residual), wp))
       call check(error, feasible .and. abs(rmse - reference) <= 1.0e-12_wp*max(1.0_wp, reference), &
          & more="the residual after the switch was not measured under HNC")
+      if (allocated(error)) return
+
+      ! A standalone ramp change must miss the HNC entry even at the identical iterate.
+      call problem%ramp%start_at(problem%closure, "KH")
+      call evaluator%residual(problem%tr, residual, feasible, err)
+      call check_moist_error(error, err)
+      if (allocated(error)) return
+      call check(error, feasible .and. problem%work%cache_hits == hits + 1, more="KH reused the cached HNC residual")
+      if (allocated(error)) return
+      params%closure = "KH"
+      call new_uv3d_problem(fresh, ctx, grid, response, sr, lr, uk, rho, beta, params, err)
+      call check_moist_error(error, err)
+      if (allocated(error)) return
+      evaluator%problem => fresh
+      allocate (kh, mold=residual)
+      call evaluator%residual(problem%tr, kh, feasible, err)
+      call check_moist_error(error, err)
+      if (allocated(error)) return
+      call check(error, feasible .and. maxval(abs(residual - kh)) < 1.0e-12_wp .and. &
+         & maxval(abs(problem%c_work - fresh%c_work)) < 1.0e-12_wp, more="ramp switch differs from fresh KH evaluation")
       call ctx%delete()
    end subroutine ramp_switch_end
 

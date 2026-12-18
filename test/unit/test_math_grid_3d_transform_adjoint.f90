@@ -171,7 +171,49 @@ contains
             deallocate (trafo)
          end do
       end do
+      call check_cartesian_weight_edits(grid, error)
    end subroutine cartesian_case
+
+   !> Reuse a single transform across edits to the weights, with and without prepare.
+   subroutine check_cartesian_weight_edits(grid, error)
+      type(moist_math_grid_3d_cartesian_type), intent(inout), target :: grid
+      type(error_type), allocatable, intent(out) :: error
+      type(moist_error), allocatable :: err
+      class(moist_math_grid_3d_trafo_type), allocatable :: trafo
+      real(wp) :: field(grid%ngrid, 1)
+      complex(wp) :: spectrum(grid%npts_k, 1)
+      integer :: mode, step
+
+      do mode = 1, 2
+         grid%w = 1.0_wp
+         call grid%new_trafo(trafo, err)
+         if (.not. allocated(err) .and. mode == 2) call trafo%prepare(1, err)
+         call check_moist_error(error, err)
+         if (allocated(error)) return
+         do step = 1, 4
+            grid%w = 1.0_wp
+            if (step == 2) grid%w(grid%ngrid) = 2.0_wp
+            if (step == 4) grid%w(1) = 2.0_wp
+            field = 1.0_wp
+            call trafo%fft_r2k(field, spectrum, err)
+            call check_moist_error(error, err)
+            if (allocated(error)) return
+            call check(error, abs(spectrum(1, 1) - sum(grid%w)) < 1.0e-11_wp, &
+               & more="reused Cartesian FFT ignored a weight change")
+            if (allocated(error)) return
+
+            ! The transpose of the zero mode returns each individual weight.
+            spectrum = 0.0_wp
+            spectrum(1, 1) = 1.0_wp
+            call trafo%fft_r2k_adj(spectrum, field, err)
+            call check_moist_error(error, err)
+            if (allocated(error)) return
+            call check(error, maxval(abs(field(:, 1) - grid%w)) < 1.0e-12_wp, &
+               & more="reused Cartesian FFT adjoint ignored a weight change")
+            if (allocated(error)) return
+         end do
+      end do
+   end subroutine check_cartesian_weight_edits
 
    subroutine molecular_type12(error)
       type(error_type), allocatable, intent(out) :: error

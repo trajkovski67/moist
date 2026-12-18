@@ -16,7 +16,7 @@ module moist_model_parameters
    use moist_utils_prettyprint, only: prettyprinter
    implicit none(type, external)
    private
-   public :: moist_model_parameters_type, print_hidden
+   public :: moist_model_parameters_type, print_hidden, reading_input
 
    !> Print level of fields and groups left out of every printed table
    integer, parameter :: print_hidden = huge(1)
@@ -60,6 +60,9 @@ module moist_model_parameters
       procedure :: register_real_vector
       !> Read or write an optional real vector of input-defined length
       procedure :: register_alloc_real_vector
+      procedure :: register_int_vector
+      !> Read or write an optional integer vector of input-defined length
+      procedure :: register_alloc_int_vector
       procedure :: register_string
       procedure :: register_alloc_string
       !> Read or write an optional string list; a bare string reads as one entry
@@ -437,7 +440,7 @@ contains
       end do
    end subroutine print_document_table
 
-   !> Print a real vector one element per line, labelled `key(i)`, or a string list on one line
+   !> Print a numeric vector one element per line, labelled `key(i)`, or a string list on one line
    !>
    !> @param[inout] array Document array
    !> @param[in] key Field name
@@ -449,7 +452,7 @@ contains
       character(len=12) :: label
       character(len=:), allocatable :: text, joined
       real(wp) :: value
-      integer :: i, stat
+      integer :: i, ival, stat
 
       if (len(array) > 0) then
          call get_value(array, 1, joined, stat=stat)
@@ -463,10 +466,15 @@ contains
          end if
       end if
       do i = 1, len(array)
-         call get_value(array, i, value, stat=stat)
-         if (stat /= 0) cycle
          write(label, "(i0)") i
-         call pp%kv(key//"("//trim(label)//")", value)
+         ! toml-f also accepts integer entries when reading a real value.
+         call get_value(array, i, ival, stat=stat)
+         if (stat == 0) then
+            call pp%kv(key//"("//trim(label)//")", ival)
+         else
+            call get_value(array, i, value, stat=stat)
+            if (stat == 0) call pp%kv(key//"("//trim(label)//")", value)
+         end if
       end do
    end subroutine print_document_array
 
@@ -527,6 +535,22 @@ contains
          if (.not. associated(value)) nullify(parent)
       end if
    end subroutine field_parent
+
+   !> Test for an unread input field without consuming it or creating output fields.
+   !>
+   !> @param[inout] self Active document
+   !> @param[in] key Optional field name relative to the current group
+   logical function reading_input(self, key)
+      class(moist_model_parameters_type), intent(inout), target :: self
+      character(len=*), intent(in), optional :: key
+      type(toml_table), pointer :: parent
+      character(len=:), allocatable :: leaf
+
+      reading_input = self%reading
+      if (.not. self%reading .or. .not. present(key)) return
+      call self%field_parent(key, parent, leaf)
+      reading_input = associated(parent)
+   end function reading_input
 
    !> Read or write one real scalar field
    !>
@@ -745,6 +769,96 @@ contains
       call move_alloc(parsed, values)
       call parent%delete(leaf)
    end subroutine register_alloc_real_vector
+
+   !> Read or write a fixed-size integer vector
+   !>
+   !> @param[inout] self Active document
+   !> @param[in] key Dotted field name
+   !> @param[inout] values Parameter values
+   !> @param[in] level Print level of the field (default 3)
+   subroutine register_int_vector(self, key, values, level)
+      class(moist_model_parameters_type), intent(inout), target :: self
+      character(len=*), intent(in) :: key
+      integer, intent(inout) :: values(:)
+      !> Print level of the field (default 3)
+      integer, intent(in), optional :: level
+      type(toml_table), pointer :: parent
+      type(toml_array), pointer :: array
+      character(len=:), allocatable :: leaf
+      integer :: parsed
+      integer :: stat, i
+
+      call self%field_parent(key, parent, leaf, level)
+      if (.not. associated(parent)) return
+      call get_value(parent, leaf, array, requested=.not. self%reading, stat=stat)
+      if (stat == 0 .and. associated(array)) then
+         if (self%reading) then
+            if (len(array) /= size(values)) stat = 1
+         end if
+         if (stat == 0) then
+            do i = 1, size(values)
+               if (self%reading) then
+                  call get_value(array, i, parsed, stat=stat)
+                  if (stat == 0) values(i) = parsed
+               else
+                  call set_value(array, i, values(i), stat=stat)
+               end if
+               if (stat /= 0) exit
+            end do
+         end if
+         if (stat == 0 .and. self%reading) call parent%delete(leaf)
+      else
+         stat = 1
+      end if
+      if (stat /= 0) call fatal_error(self%failure, "Invalid parameter vector: "//self%qualified(key))
+   end subroutine register_int_vector
+
+   !> Read or write an optional integer vector of input-defined length
+   !>
+   !> @param[inout] self Active document
+   !> @param[in] key Dotted field name
+   !> @param[inout] values Optional vector; an absent key keeps its current value
+   !> @param[in] level Print level of the field (default 3)
+   subroutine register_alloc_int_vector(self, key, values, level)
+      !> Active document
+      class(moist_model_parameters_type), intent(inout), target :: self
+      !> Dotted field name
+      character(len=*), intent(in) :: key
+      !> Optional vector; an absent key keeps its current value
+      integer, allocatable, intent(inout) :: values(:)
+      !> Print level of the field (default 3)
+      integer, intent(in), optional :: level
+      type(toml_table), pointer :: parent
+      type(toml_array), pointer :: array
+      character(len=:), allocatable :: leaf
+      integer, allocatable :: parsed(:)
+      integer :: stat, i
+
+      if (.not. self%reading) then
+         if (allocated(values)) call self%register_int_vector(key, values, level)
+         return
+      end if
+      call self%field_parent(key, parent, leaf, level)
+      if (.not. associated(parent)) return
+      call get_value(parent, leaf, array, stat=stat)
+      if (stat == 0 .and. associated(array)) then
+         allocate (parsed(len(array)), stat=stat)
+         if (stat == 0) then
+            do i = 1, size(parsed)
+               call get_value(array, i, parsed(i), stat=stat)
+               if (stat /= 0) exit
+            end do
+         end if
+      else
+         stat = 1
+      end if
+      if (stat /= 0) then
+         call fatal_error(self%failure, "Invalid parameter vector: "//self%qualified(key))
+         return
+      end if
+      call move_alloc(parsed, values)
+      call parent%delete(leaf)
+   end subroutine register_alloc_int_vector
 
    !> Read or write an allocatable string; absent values remain unallocated
    !>

@@ -46,13 +46,19 @@ module moist_math_grid_deposit
       integer, allocatable :: point(:)
       !> Normalised weight w_i P_ia / m_a of each deposit (ndeposit)
       real(wp), allocatable :: share(:)
+      !> Positive quadrature weights w_i of the points, bohr^3 (npoint)
+      real(wp), allocatable :: point_w(:)
    contains
       !> Build the stencils of points in a box of given side
       procedure :: build => deposit_build
       !> Lattice values at the points (P)
       procedure :: interpolate => deposit_interpolate
+      !> Quadrature-weighted lattice values at the points (W P)
+      procedure :: interpolate_weighted => deposit_interpolate_weighted
       !> Normalised deposition of point values on the cells (R)
       procedure :: restrict => deposit_restrict
+      !> Unweighted deposition R(W^{-1} fm) = (sum_i P_ia fm_i) / m_a, 0 on empty cells
+      procedure :: restrict_unweighted => deposit_restrict_unweighted
    end type grid_deposit_type
 
 contains
@@ -179,7 +185,10 @@ contains
       if (allocated(self%point)) deallocate (self%point)
       if (allocated(self%share)) deallocate (self%share)
       if (allocated(self%mass)) deallocate (self%mass)
+      if (allocated(self%point_w)) deallocate (self%point_w)
       allocate (self%offset(ncell + 1), self%point(nkept), self%share(nkept), self%mass(ncell))
+      allocate (self%point_w(self%npoint))
+      self%point_w = w
       self%offset(1) = 1
       do a = 1, ncell
          self%offset(a + 1) = self%offset(a) + ncount(a)
@@ -221,6 +230,10 @@ contains
       integer :: i, c, k
       real(wp) :: s
 
+      if (size(fc, 2) == 3 .and. size(fm, 2) == 3) then
+         call interpolate_three(self, fc, fm, nthreads, .false.)
+         return
+      end if
       do c = 1, size(fc, 2)
          !$omp parallel do schedule(static) num_threads(max(1, nthreads)) private(k, s)
          do i = 1, self%npoint
@@ -252,6 +265,10 @@ contains
       integer :: a, c, e
       real(wp) :: s
 
+      if (size(fc, 2) == 3 .and. size(fm, 2) == 3) then
+         call restrict_three(self, fm, fc, nthreads, .false.)
+         return
+      end if
       do c = 1, size(fm, 2)
          !$omp parallel do schedule(static) num_threads(max(1, nthreads)) private(e, s)
          do a = 1, size(self%mass)
@@ -264,5 +281,142 @@ contains
          !$omp end parallel do
       end do
    end subroutine deposit_restrict
+
+   !> Quadrature-weighted lattice values at the points: fm(i, :) = w_i * sum_a P_ia fc(a, :)
+   !>
+   !> @param[in]  self      built transfers
+   !> @param[in]  fc        cell values, x fastest (n^3, ncol)
+   !> @param[out] fm        weighted point values (npoint, ncol)
+   !> @param[in]  nthreads  threads
+   subroutine deposit_interpolate_weighted(self, fc, fm, nthreads)
+      !> Transfers
+      class(grid_deposit_type), intent(in) :: self
+      !> Cell values
+      real(wp), intent(in) :: fc(:, :)
+      !> Weighted point values
+      real(wp), intent(out) :: fm(:, :)
+      !> Threads
+      integer, intent(in) :: nthreads
+      integer :: i, c, k
+      real(wp) :: s
+
+      if (size(fc, 2) == 3 .and. size(fm, 2) == 3) then
+         call interpolate_three(self, fc, fm, nthreads, .true.)
+         return
+      end if
+      do c = 1, size(fc, 2)
+         !$omp parallel do schedule(static) num_threads(max(1, nthreads)) private(k, s)
+         do i = 1, self%npoint
+            s = 0.0_wp
+            do k = 1, 8
+               s = s + self%weight(k, i)*fc(self%corner(k, i), c)
+            end do
+            fm(i, c) = self%point_w(i)*s
+         end do
+         !$omp end parallel do
+      end do
+   end subroutine deposit_interpolate_weighted
+
+   !> Unweighted deposition R(W^{-1} fm): fc(a, :) = sum_i P_ia fm(i, :) / m_a, 0 on empty cells
+   !>
+   !> @param[in]  self      built transfers
+   !> @param[in]  fm        weighted point values (npoint, ncol)
+   !> @param[out] fc        cell values, x fastest (n^3, ncol)
+   !> @param[in]  nthreads  threads
+   subroutine deposit_restrict_unweighted(self, fm, fc, nthreads)
+      !> Transfers
+      class(grid_deposit_type), intent(in) :: self
+      !> Weighted point values
+      real(wp), intent(in) :: fm(:, :)
+      !> Cell values
+      real(wp), intent(out) :: fc(:, :)
+      !> Threads
+      integer, intent(in) :: nthreads
+      integer :: a, c, e, pt
+      real(wp) :: s
+
+      if (size(fc, 2) == 3 .and. size(fm, 2) == 3) then
+         call restrict_three(self, fm, fc, nthreads, .true.)
+         return
+      end if
+      do c = 1, size(fm, 2)
+         !$omp parallel do schedule(static) num_threads(max(1, nthreads)) private(e, pt, s)
+         do a = 1, size(self%mass)
+            s = 0.0_wp
+            do e = self%offset(a), self%offset(a + 1) - 1
+               pt = self%point(e)
+               s = s + (self%share(e)/self%point_w(pt))*fm(pt, c)
+            end do
+            fc(a, c) = s
+         end do
+         !$omp end parallel do
+      end do
+   end subroutine deposit_restrict_unweighted
+
+   !> The three site fields share the same eight-point stencil. Keep each
+   !> reduction in its original order, but read corner and weight only once.
+   subroutine interpolate_three(self, fc, fm, nthreads, weighted)
+      class(grid_deposit_type), intent(in) :: self
+      real(wp), intent(in) :: fc(:, :)
+      real(wp), intent(out) :: fm(:, :)
+      integer, intent(in) :: nthreads
+      logical, intent(in) :: weighted
+      integer :: i, a, k
+      real(wp) :: u, v, r, w
+
+      !$omp parallel do schedule(static) num_threads(max(1, nthreads)) private(a, k, u, v, r, w)
+      do i = 1, self%npoint
+         u = 0.0_wp
+         v = 0.0_wp
+         r = 0.0_wp
+         do k = 1, 8
+            a = self%corner(k, i)
+            w = self%weight(k, i)
+            u = u + w*fc(a, 1)
+            v = v + w*fc(a, 2)
+            r = r + w*fc(a, 3)
+         end do
+         if (weighted) then
+            u = self%point_w(i)*u
+            v = self%point_w(i)*v
+            r = self%point_w(i)*r
+         end if
+         fm(i, 1) = u
+         fm(i, 2) = v
+         fm(i, 3) = r
+      end do
+      !$omp end parallel do
+   end subroutine interpolate_three
+
+   !> Cell populations vary strongly across the box. Distribute short runs
+   !> of cells round-robin while keeping all contributions to a cell local.
+   subroutine restrict_three(self, fm, fc, nthreads, unweighted)
+      class(grid_deposit_type), intent(in) :: self
+      real(wp), intent(in) :: fm(:, :)
+      real(wp), intent(out) :: fc(:, :)
+      integer, intent(in) :: nthreads
+      logical, intent(in) :: unweighted
+      integer :: a, e, pt
+      real(wp) :: u, v, r, w
+
+      !$omp parallel do schedule(static, 64) num_threads(max(1, nthreads)) private(e, pt, u, v, r, w)
+      do a = 1, size(self%mass)
+         u = 0.0_wp
+         v = 0.0_wp
+         r = 0.0_wp
+         do e = self%offset(a), self%offset(a + 1) - 1
+            pt = self%point(e)
+            w = self%share(e)
+            if (unweighted) w = w/self%point_w(pt)
+            u = u + w*fm(pt, 1)
+            v = v + w*fm(pt, 2)
+            r = r + w*fm(pt, 3)
+         end do
+         fc(a, 1) = u
+         fc(a, 2) = v
+         fc(a, 3) = r
+      end do
+      !$omp end parallel do
+   end subroutine restrict_three
 
 end module moist_math_grid_deposit

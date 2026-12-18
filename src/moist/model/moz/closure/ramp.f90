@@ -40,6 +40,8 @@ module moist_model_moz_closure_ramp
    contains
       !> Put the closure on the first rung of a cold solve
       procedure :: start => ramp_start
+      !> Put the closure on the rung matching a closure name
+      procedure :: start_at => ramp_start_at
       !> Put the closure back on the requested rung
       procedure :: finish => ramp_finish
       !> Step up one rung once the residual is below the threshold
@@ -106,6 +108,29 @@ contains
 
       call select_rung(self, closure, 1)
    end subroutine ramp_start
+
+   !> Put the closure on the rung matching a closure name, or the requested rung if absent
+   !>
+   !> @param[inout] self    ramp
+   !> @param[inout] closure closure of the solve
+   !> @param[in]    name    rung closure name
+   subroutine ramp_start_at(self, closure, name)
+      !> Ramp
+      class(moist_model_moz_closure_ramp_type), intent(inout) :: self
+      !> Closure of the solve
+      class(moist_model_moz_closure_type), allocatable, intent(inout) :: closure
+      !> Rung closure name
+      character(len=*), intent(in) :: name
+      integer :: i
+
+      do i = 1, size(self%names)
+         if (to_lower(trim(adjustl(self%names(i)))) == to_lower(trim(adjustl(name)))) then
+            call select_rung(self, closure, i)
+            return
+         end if
+      end do
+      call select_rung(self, closure, size(self%rungs))
+   end subroutine ramp_start_at
 
    !> Put the closure back on the requested rung
    !>

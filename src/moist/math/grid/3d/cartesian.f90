@@ -29,7 +29,8 @@ module moist_math_grid_3d_cartesian
 
    !> Cartesian volume domain with a centroid-following origin
    !>
-   !> No transform handles; destroy borrowed engines before geometry mutation
+   !> Destroy borrowed engines before rebuilding the grid. In-place weight edits
+   !> between transforms are visible to the forward FFT and its adjoint.
    type, extends(moist_math_grid_3d_type) :: moist_math_grid_3d_cartesian_type
       !> Publish Gaussian widths
       logical, private :: gaussian = .false.
@@ -104,6 +105,7 @@ module moist_math_grid_3d_cartesian
       procedure :: fft_k2r => cartesian_trafo_fft_k2r
       procedure :: fft_r2k_adj => cartesian_trafo_fft_r2k_adj
       procedure :: fft_k2r_adj => cartesian_trafo_fft_k2r_adj
+      procedure :: has_geometry_derivatives => cartesian_trafo_has_geometry_derivatives
       procedure :: accumulate_r2k_geometry => cartesian_trafo_r2k_geometry
       procedure :: accumulate_k2r_geometry => cartesian_trafo_k2r_geometry
       procedure :: destroy => cartesian_trafo_destroy
@@ -960,6 +962,17 @@ contains
       end do
       !$omp end parallel do
    end subroutine cartesian_trafo_fft_k2r_adj
+
+   !> Translation-invariant Cartesian transforms have zero geometry pullbacks
+   !>
+   !> @param[in] self Trafo instance
+   pure logical function cartesian_trafo_has_geometry_derivatives(self) result(has)
+      !> Trafo instance
+      class(moist_math_grid_3d_cartesian_trafo_type), intent(in) :: self
+
+      associate (s => self); end associate
+      has = .false.
+   end function cartesian_trafo_has_geometry_derivatives
 
    !> Geometry pullback of the forward FFT: constant under the admitted centroid translation
    !>

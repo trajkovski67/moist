@@ -4,6 +4,9 @@
 #include <complex>
 #include <cstdio>
 #include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #include <finufft/plan.hpp>
 #include <finufft/simd.hpp>
@@ -291,6 +294,50 @@ int FINUFFT_PLAN_T<T>::deconvolveBatch(int batchSize, std::complex<T> *fkBatch,
   // Quick and dirty way to change direction 1 into direction 2 and vice versa
   // if adjoint operation is requested.
   if (adjoint) dir = 3 - dir;
+#ifdef _OPENMP
+  // moist patch: parallelize 3D deconvolve across k3 xy-planes when batchSize < nthreads
+  // so small-batch transforms (e.g. water with batchSize=1 or 2) use all cores.
+  const int nthr = std::min<int>(MY_OMP_GET_MAX_THREADS(), opts.nthreads);
+  if (dim == 3 && batchSize < nthr && !omp_in_parallel()) {
+    const BIGINT ms  = mstu[0];
+    const BIGINT mt  = mstu[1];
+    const BIGINT mu  = mstu[2];
+    const auto &ker3 = m.phiHat[2];
+    const BIGINT nf1 = m.nfdim[0];
+    const BIGINT nf2 = m.nfdim[1];
+    const BIGINT nf3 = m.nfdim[2];
+    BIGINT k3min = -mu / 2, k3max = (mu - 1) / 2;
+    if (mu == 0) k3max = -1;
+    BIGINT pp0 = -2 * k3min * ms * mt, pn0 = 0;
+    if (opts.modeord == 1) {
+      pp0 = 0;
+      pn0 = 2 * (k3max + 1) * ms * mt;
+    }
+    const BIGINT np = nf1 * nf2;
+#pragma omp parallel num_threads(nthr)
+    {
+      for (int i = 0; i < batchSize; i++) {
+        std::complex<T> *fwi = fwBatch + i * nf();
+        T *fki               = reinterpret_cast<T *>(fkBatch + i * N());
+        if (dir == 2) {
+#pragma omp for schedule(static) nowait
+          for (BIGINT j = np * (k3max + 1); j < np * (nf3 + k3min); ++j)
+            fwi[j] = 0.0;
+        }
+#pragma omp for schedule(static) nowait
+        for (BIGINT k3 = 0; k3 <= k3max; ++k3)
+          deconvolveshuffle2d(dir, T(1) / ker3[k3], fki + pp0 + k3 * (2 * ms * mt),
+                              &fwi[np * k3]);
+#pragma omp for schedule(static) nowait
+        for (BIGINT k3 = k3min; k3 < 0; ++k3)
+          deconvolveshuffle2d(dir, T(1) / ker3[-k3],
+                              fki + pn0 + (k3 - k3min) * (2 * ms * mt),
+                              &fwi[np * (nf3 + k3)]);
+      }
+    }
+    return 0;
+  }
+#endif
 #pragma omp parallel for num_threads(batchSize)
   for (int i = 0; i < batchSize; i++) {
     std::complex<T> *fwi = fwBatch + i * nf(); // start of i'th fw array in
@@ -363,11 +410,18 @@ int FINUFFT_PLAN_T<TF>::execute_internal(TC *cj, TC *fk, bool adjoint, int ntran
     if (opts.debug)
       printf("[%s] start%s ntrans=%d (%d batches, bsize=%d)...\n", "execute",
              adjoint ? " adjoint" : "", ntrans_actual, nbatch, batchSize);
-    // allocate temporary buffers
-    bool scratch_provided = scratch_size >= size_t(nf() * batchSize);
-    std::vector<TC, xsimd::aligned_allocator<TC, 64>> fwBatch_(
-        scratch_provided ? 0 : nf() * batchSize);
-    TC *fwBatch = scratch_provided ? aligned_scratch : fwBatch_.data();
+    // reuse persistent 64-byte aligned fine-grid scratch (avoids per-call mmap/zero/free)
+    const size_t needed   = size_t(nf()) * size_t(batchSize);
+    bool scratch_provided = scratch_size >= needed;
+    TC *fwBatch           = aligned_scratch;
+    if (!scratch_provided) {
+      if (fw_scratch_size < needed) {
+        fw_scratch.reset(static_cast<TC *>(
+            ::operator new(needed * sizeof(TC), std::align_val_t{64})));
+        fw_scratch_size = needed;
+      }
+      fwBatch = fw_scratch.get();
+    }
     for (int b = 0; b * batchSize < ntrans_actual; b++) { // .....loop b over batches
 
       // current batch is either batchSize, or possibly truncated if last one

@@ -1,6 +1,6 @@
 !> Settings of the 3D MOZ (UV) solve
 !>
-!> JSON/TOML keys: closure, correction, finite_size, susceptibility, convergence.*, solver.* with
+!> JSON/TOML keys: closure, correction, pc_plus_response, finite_size, susceptibility, convergence.*, solver.* with
 !> the solver controls as a nested group plus solver.jfnk.precond and its precond_* settings,
 !> and solvent.* with the settings of the 1D VV solve of the model's solvent copy
 !> Verbosity and thread count come from the run context
@@ -31,6 +31,8 @@ module moist_model_moz_3d_parameters
       character(len=8) :: closure = "HNC"
       !> Pressure correction added to the solvation free energy: none, PC or PC+
       character(len=8) :: correction = "none"
+      !> Include PC+ in the EC-RISM SCF energy, response and gradient
+      logical :: pc_plus_response = .true.
       !> Independent leading electrostatic finite-size term: none or huenenberger
       character(len=16) :: finite_size = "none"
       !> Solvent response on the grid's k-points
@@ -50,11 +52,20 @@ module moist_model_moz_3d_parameters
       logical :: reuse_initial_guess = .true.
       !> Cold initial field: cs0 maps c_s = 0; ts0 sets t_s = 0 directly
       character(len=8) :: cold_guess = "cs0"
+      !> Nonlinear Cartesian starting field, independent of the target preconditioner
+      character(len=4) :: aux_guess = "off"
+      !> Relaxed molecular transform tolerance for early analytic products, zero disables
+      real(wp) :: jvp_tol = 0.0_wp
+      !> Prefer FP32 for forward and adjoint Krylov cycles, or force FP64 throughout the inner solves.
+      character(len=4) :: inner_precision = "fp32"
+      !> Precision of lattice products and optional double-precision residual check
+      character(len=6) :: aux_precision = "auto"
+      logical :: aux_verify = .false.
       !> Preconditioner of the Newton-Krylov solves: none or cartesian-aux
       character(len=16) :: precond = "none"
-      !> cartesian-aux: requested cells per axis of the auxiliary lattice, even, at least 4, capped by the grid
+      !> Requested even auxiliary size (>=4), or 0 to choose after the grid is built
       integer :: precond_aux_n = 64
-      !> cartesian-aux: precond_aux_n/2 adds a coarse lattice of half the capped fine cells, precond_aux_n none
+      !> Half the auxiliary size adds a coarse level, equal disables it, 0 selects from the closure
       integer :: precond_coarse_n = 32
       !> cartesian-aux: most Krylov steps of each lattice solve, at least 1
       integer :: precond_inner_max_iter = 2
@@ -85,6 +96,7 @@ contains
 
       self%closure = defaults%closure
       self%correction = defaults%correction
+      self%pc_plus_response = defaults%pc_plus_response
       self%finite_size = defaults%finite_size
       self%susceptibility = defaults%susceptibility
       self%tolerance = defaults%tolerance
@@ -93,6 +105,11 @@ contains
       self%closure_ramp_rmse = defaults%closure_ramp_rmse
       self%reuse_initial_guess = defaults%reuse_initial_guess
       self%cold_guess = defaults%cold_guess
+      self%aux_guess = defaults%aux_guess
+      self%jvp_tol = defaults%jvp_tol
+      self%inner_precision = defaults%inner_precision
+      self%aux_precision = defaults%aux_precision
+      self%aux_verify = defaults%aux_verify
       self%precond = defaults%precond
       self%precond_aux_n = defaults%precond_aux_n
       self%precond_coarse_n = defaults%precond_coarse_n
@@ -111,6 +128,7 @@ contains
 
       call self%register_string("closure", self%closure, level=2)
       call self%register_string("correction", self%correction, level=2)
+      call self%register_logical("pc_plus_response", self%pc_plus_response, level=2)
       call self%register_string("finite_size", self%finite_size, level=2)
       call self%register_string("susceptibility", self%susceptibility)
       call self%register_real_scalar("convergence.tolerance", self%tolerance, level=2)
@@ -119,6 +137,7 @@ contains
       call self%register_real_scalar("convergence.closure_ramp_rmse", self%closure_ramp_rmse)
       call self%register_logical("convergence.reuse_initial_guess", self%reuse_initial_guess)
       call self%register_string("convergence.cold_guess", self%cold_guess)
+      call self%register_string("convergence.aux_guess", self%aux_guess)
       call self%register_group("solver", self%solver)
       ! Preconditioner settings print with the JFNK controls
       call self%register_string("solver.jfnk.precond", self%precond, &
@@ -130,6 +149,14 @@ contains
       call self%register_int_scalar("solver.jfnk.precond_inner_max_iter", self%precond_inner_max_iter, &
          & level=self%solver%group_level("jfnk", 3))
       call self%register_real_scalar("solver.jfnk.precond_inner_rtol", self%precond_inner_rtol, &
+         & level=self%solver%group_level("jfnk", 3))
+      call self%register_real_scalar("solver.jfnk.jvp_tol", self%jvp_tol, &
+         & level=self%solver%group_level("jfnk", 3))
+      call self%register_string("solver.jfnk.inner_precision", self%inner_precision, &
+         & level=self%solver%group_level("jfnk", 3))
+      call self%register_string("solver.jfnk.aux_precision", self%aux_precision, &
+         & level=self%solver%group_level("jfnk", 3))
+      call self%register_logical("solver.jfnk.aux_verify", self%aux_verify, &
          & level=self%solver%group_level("jfnk", 3))
       call self%register_group("solvent", self%solvent)
    end subroutine register_3d_entries
@@ -149,6 +176,10 @@ contains
       if (allocated(error)) return
       call check_correction_name(self%correction, error)
       if (allocated(error)) return
+      if (.not. self%pc_plus_response .and. to_lower(trim(adjustl(self%correction))) /= "pc+") then
+         call fatal_error(error, "pc_plus_response = false requires correction = PC+")
+         return
+      end if
       call check_finite_size_name(self%finite_size, error)
       if (allocated(error)) return
       if (.not. any(to_lower(trim(adjustl(self%cold_guess))) == cold_guess_modes)) then
@@ -165,8 +196,33 @@ contains
          call fatal_error(error, "huenenberger correction requires the OZ solvent susceptibility")
          return
       end if
+      self%aux_guess = to_lower(adjustl(self%aux_guess))
+      self%inner_precision = to_lower(adjustl(self%inner_precision))
+      self%aux_precision = to_lower(adjustl(self%aux_precision))
+      if (.not. any(self%aux_guess == [character(len=4) :: "auto", "on", "off"])) then
+         call fatal_error(error, "convergence.aux_guess must be auto, on or off")
+         return
+      end if
+      if (.not. any(self%inner_precision == ["fp32", "fp64"])) then
+         call fatal_error(error, "solver.jfnk.inner_precision must be fp32 or fp64")
+         return
+      end if
+      if (.not. any(self%aux_precision == [character(len=6) :: "auto", "single", "double"])) then
+         call fatal_error(error, "solver.jfnk.aux_precision must be auto, single or double")
+         return
+      end if
+      if (.not. ieee_is_finite(self%jvp_tol) .or. self%jvp_tol < 0.0_wp .or. self%jvp_tol >= 1.0_wp) then
+         call fatal_error(error, "solver.jfnk.jvp_tol must be in [0, 1)")
+         return
+      end if
       call check_preconditioner_name(self%precond, preconditioners_3d_uv, "3D UV", error)
       if (allocated(error)) return
+      if (self%aux_guess == "on" .or. to_lower(trim(adjustl(self%precond))) == "cartesian-aux") then
+         if (self%precond_aux_n /= 0 .and. (self%precond_aux_n < 4 .or. mod(self%precond_aux_n, 2) /= 0)) then
+            call fatal_error(error, "cartesian-aux: jfnk.precond_aux_n must be even and at least 4, or 0 for automatic")
+            return
+         end if
+      end if
       if (to_lower(trim(adjustl(self%precond))) == "cartesian-aux") then
          call check_cartesian_aux(self, error)
          if (allocated(error)) return
@@ -198,11 +254,13 @@ contains
       !> First invalid setting
       type(error_type), allocatable, intent(out) :: error
 
-      if (self%precond_aux_n < 4 .or. mod(self%precond_aux_n, 2) /= 0) then
-         call fatal_error(error, "cartesian-aux: jfnk.precond_aux_n must be even and at least 4")
-      else if (self%precond_coarse_n /= self%precond_aux_n .and. 2*self%precond_coarse_n /= self%precond_aux_n) then
+      integer :: n
+
+      ! Specifying just the coarse level fixes the fine side at the legacy 64.
+      n = merge(self%precond_aux_n, 64, self%precond_aux_n /= 0)
+      if (self%precond_coarse_n /= 0 .and. self%precond_coarse_n /= n .and. self%precond_coarse_n /= n/2) then
          call fatal_error(error, "cartesian-aux: jfnk.precond_coarse_n must be precond_aux_n/2, "// &
-            & "or precond_aux_n without a coarse lattice")
+            & "precond_aux_n without a coarse lattice, or 0 for automatic (an omitted auxiliary size uses 64)")
       else if (self%precond_inner_max_iter < 1) then
          call fatal_error(error, "cartesian-aux: jfnk.precond_inner_max_iter must be at least 1")
       else if (.not. positive(self%precond_inner_rtol) .or. self%precond_inner_rtol >= 1.0_wp) then

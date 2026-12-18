@@ -4,6 +4,7 @@
 #include <complex>
 #include <cstdint>
 #include <memory>
+#include <new>
 
 #include "finufft_common/common.h"
 #include "finufft_errors.h"
@@ -87,6 +88,15 @@ private:
   // because of the unique_ptr member.
   FINUFFT_PLAN_T(const FINUFFT_PLAN_T &)            = delete;
   FINUFFT_PLAN_T &operator=(const FINUFFT_PLAN_T &) = delete;
+
+  struct AlignedScratchDeleter {
+    void operator()(TC *p) const noexcept {
+      if (p) ::operator delete(p, std::align_val_t{64});
+    }
+  };
+  // Persistent 64-byte aligned fine-grid scratch reused across execute calls
+  mutable std::unique_ptr<TC, AlignedScratchDeleter> fw_scratch;
+  mutable size_t fw_scratch_size = 0;
 
   // ---------- Mutable computed state (Rust M-paradigm) ----------
   // All state that is built up across makeplan/setpts lives here.

@@ -25,7 +25,8 @@ module test_math_grid_radial
       & moist_math_grid_radial_mapping_linear_type, new_linear_mapping, &
       & moist_math_grid_radial_mapping_becke_type, new_becke_mapping, &
       & moist_math_grid_radial_mapping_handymod_type, new_handymod_mapping, &
-      & moist_math_grid_radial_mapping_knowles_type, new_knowles_mapping
+      & moist_math_grid_radial_mapping_knowles_type, new_knowles_mapping, &
+      & moist_math_grid_radial_mapping_stretched_type, new_stretched_mapping
    use moist_math_grid_radial_grid, only: moist_math_grid_radial_type, &
       & moist_math_grid_radial_recipe_type, new_radial_grid, new_uniform_radial_pair
    implicit none(type, external)
@@ -55,6 +56,7 @@ contains
          new_unittest("handymod_finite_integrals", test_handymod_integrals), &
          new_unittest("knowles_mapped_integrals", test_knowles_integrals), &
          new_unittest("knowles_mura_knowles_nodes", test_knowles_mura_knowles), &
+         new_unittest("stretched_finite_integrals", test_stretched_integrals), &
          new_unittest("handymod_accepts_valid", test_handymod_valid), &
          new_unittest("knowles_accepts_valid", test_knowles_valid), &
          new_unittest("handymod_rmin_nan", test_handymod_rmin_nan_fails, should_fail=.true.), &
@@ -1162,6 +1164,7 @@ contains
       type(moist_math_grid_radial_mapping_becke_type) :: becke, becke_z
       type(moist_math_grid_radial_mapping_handymod_type) :: hm
       type(moist_math_grid_radial_mapping_knowles_type) :: kn, kn_z
+      type(moist_math_grid_radial_mapping_stretched_type) :: st
       type(mctc_error), allocatable :: merr
       real(wp), parameter :: ms(4) = [0.5_wp, 1.0_wp, 2.0_wp, 3.0_wp]
       integer :: i
@@ -1197,6 +1200,75 @@ contains
       call check_moist_error(error, merr, "Knowles element mapping")
       if (allocated(error)) return
       call check_mapping_jacobian(error, kn_z, 2, "Knowles element mapping")
+      if (allocated(error)) return
+      call new_stretched_mapping(st, 0.2_wp, 24.0_wp, 2.5_wp, 0.55_wp, 0.12_wp, merr)
+      call check_moist_error(error, merr, "Stretched mapping")
+      if (allocated(error)) return
+      call check_mapping_jacobian(error, st, 1, "Stretched mapping")
    end subroutine test_mapping_jacobian
+
+   !> Stretched finite mapping: exact endpoints, ratio=1 linear limit, integral accuracy, and error paths
+   subroutine test_stretched_integrals(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(moist_math_grid_radial_mapping_stretched_type) :: st, st_lin
+      type(moist_math_grid_radial_rule_gauss_legendre_type) :: gl
+      type(moist_math_grid_radial_recipe_type) :: rec
+      type(moist_math_grid_radial_type) :: rg
+      type(mctc_error), allocatable :: merr
+      real(wp) :: integral, exact
+      real(wp), allocatable :: r(:), w(:)
+
+      ! The public type also supports direct initialization with its defaults.
+      call check(error, abs(st%map(1, 1.0_wp) - st%rmax) < 1.0e-14_wp, "Default stretched endpoint mismatch")
+      if (allocated(error)) return
+      call mapped_nodes(rule_gauss_legendre, 64, st, 1, r, w, merr)
+      call check_moist_error(error, merr, "Default stretched mapping")
+      if (allocated(error)) return
+      call check(error, abs(sum(w) - (st%rmax - st%rmin)) < 1.0e-12_wp, "Default stretched weights miss the span")
+      if (allocated(error)) return
+
+      call new_stretched_mapping(st_lin, 0.0_wp, 10.0_wp, 1.0_wp, 0.5_wp, 0.1_wp, merr)
+      call check_moist_error(error, merr, "Stretched ratio=1")
+      if (allocated(error)) return
+      call check(error, abs(st_lin%map(1, -1.0_wp)) < 1.0e-14_wp .and. &
+         & abs(st_lin%map(1, 0.0_wp) - 5.0_wp) < 1.0e-14_wp .and. &
+         & abs(st_lin%map(1, 1.0_wp) - 10.0_wp) < 1.0e-14_wp, "ratio=1 did not match linear map")
+      if (allocated(error)) return
+
+      call new_stretched_mapping(st, 0.0_wp, 24.0_wp, 2.5_wp, 0.55_wp, 0.12_wp, merr)
+      call check_moist_error(error, merr, "Stretched map")
+      if (allocated(error)) return
+      call check(error, abs(st%map(1, -1.0_wp)) < 1.0e-14_wp .and. &
+         & abs(st%map(1, 1.0_wp) - 24.0_wp) < 1.0e-14_wp, "Stretched map endpoints mismatch")
+      if (allocated(error)) return
+
+      call new_gauss_legendre_rule(gl)
+      allocate (rec%rule, source=gl)
+      allocate (rec%mapping, source=st)
+      rec%npts = 64
+      call new_radial_grid(rg, rec, 1, merr)
+      call check_moist_error(error, merr, "Stretched radial grid")
+      if (allocated(error)) return
+      integral = sum(rg%w*rg%r**2*exp(-0.5_wp*rg%r))
+      exact = 16.0_wp - exp(-12.0_wp)*(2.0_wp*24.0_wp**2 + 8.0_wp*24.0_wp + 16.0_wp)
+      call check(error, abs(integral - exact) < 1.0e-10_wp, "Stretched radial integral inaccurate")
+      if (allocated(error)) return
+
+      ! Changing the ratio after construction must also rescale the nodes and weights.
+      st%ratio = 1.0_wp
+      call st%transform(1, [0.0_wp], [2.0_wp], r, w, merr)
+      call check_moist_error(error, merr, "Updated stretched mapping")
+      if (allocated(error)) return
+      call check(error, abs(st%map(1, 1.0_wp) - 24.0_wp) < 1.0e-14_wp .and. &
+         & abs(r(1) - 12.0_wp) < 1.0e-14_wp .and. abs(w(1) - 24.0_wp) < 1.0e-14_wp, &
+         & "Updated stretched ratio did not give linear mapping")
+      if (allocated(error)) return
+
+      call new_stretched_mapping(st, 0.0_wp, 24.0_wp, 0.0_wp, 0.5_wp, 0.1_wp, merr)
+      call check(error, allocated(merr), "Accepted nonpositive stretched ratio")
+      if (allocated(error)) return
+      call new_stretched_mapping(st, 0.0_wp, 24.0_wp, 2.5_wp, 1.0_wp, 0.1_wp, merr)
+      call check(error, allocated(merr), "Accepted out-of-range stretched transition")
+   end subroutine test_stretched_integrals
 
 end module test_math_grid_radial

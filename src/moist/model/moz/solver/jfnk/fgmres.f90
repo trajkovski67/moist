@@ -8,7 +8,7 @@ submodule(moist_model_moz_solver_jfnk) moist_model_moz_solver_jfnk_fgmres
 contains
 
    module subroutine fgmres_linear_solve(self, residual_cb, gamma_curr, f_curr, rhs_flat, delta_flat, &
-                                         eta, feasible, error, gmres_iters)
+                                         eta, feasible, error, gmres_iters, slope_out, has_slope)
       class(moist_model_moz_solver_jfnk_type), intent(inout) :: self
       class(moist_model_moz_solver_evaluator_type), intent(in) :: residual_cb
       real(wp), intent(in) :: gamma_curr(:, :)
@@ -19,22 +19,28 @@ contains
       logical, intent(out) :: feasible
       type(error_type), allocatable, intent(out) :: error
       integer, intent(out), optional :: gmres_iters
+      real(wp), intent(out), optional :: slope_out
+      logical, intent(out), optional :: has_slope
 
       !> Vector length, cycle length, cycle step, steps kept by the least-squares solve
-      integer :: nflat, m, k, kk, i, j
+      integer :: nflat, m, k, kk, i, j, ncycles
       !> Arnoldi steps so far
       integer :: gmres_iter
       !> Cycle outcome
       logical :: converged, breakdown, cycle_end, usable
       !> Residual norms and tolerance
-      real(wp) :: beta, rho, h_jj, tol, rho_prev_restart, znorm
+      real(wp) :: beta, beta0, rho, h_jj, tol, rho_prev_restart, znorm, s_val
 
       feasible = .true.
       nflat = size(rhs_flat)
       m = max(1, self%params%restart)
       gmres_iter = 0
+      ncycles = 0
       if (present(gmres_iters)) gmres_iters = 0
+      if (present(slope_out)) slope_out = 0.0_wp
+      if (present(has_slope)) has_slope = .false.
       self%nrecycled = 0
+      call self%workspace%ensure_basis(merge(self%team_size(), 1, nflat >= parallel_vector_size))
       call self%workspace%ensure_flexible(nflat, m)
 
       !$omp parallel do schedule(static) num_threads(merge(self%team_size(), 1, nflat >= parallel_vector_size))
@@ -50,6 +56,7 @@ contains
          return
       end if
       if (beta == 0.0_wp) return
+      beta0 = beta
       tol = max(tiny(1.0_wp), eta*beta)
       rho_prev_restart = beta
 
@@ -141,9 +148,25 @@ contains
                & delta_flat, self%team_size())
          end if
          converged = rho < tol .and. kk == k
-         if (converged) exit
+         if (converged) then
+            if (ncycles == 1 .and. self%jvp_ready .and. ieee_is_finite(rho)) then
+               s_val = -(beta0*beta0 - rho*rho)
+               if (ieee_is_finite(s_val)) then
+                  if (present(slope_out)) slope_out = s_val
+                  if (present(has_slope)) has_slope = .true.
+               end if
+            end if
+            exit
+         end if
          if (gmres_iter == self%params%max_krylov) then
             self%ncapped_stage = self%ncapped_stage + 1
+            if (ncycles == 1 .and. kk == k .and. self%jvp_ready .and. ieee_is_finite(rho)) then
+               s_val = -(beta0*beta0 - rho*rho)
+               if (ieee_is_finite(s_val)) then
+                  if (present(slope_out)) slope_out = s_val
+                  if (present(has_slope)) has_slope = .true.
+               end if
+            end if
             exit
          end if
          ! No usable column: another cycle from the same residual would repeat it
@@ -151,6 +174,13 @@ contains
          if (rho_prev_restart > 0.0_wp .and. self%params%stagnation_tol > 0.0_wp .and. kk == k) then
             if ((rho_prev_restart - rho)/rho_prev_restart < self%params%stagnation_tol) then
                self%nstagnated_stage = self%nstagnated_stage + 1
+               if (ncycles == 1 .and. self%jvp_ready .and. ieee_is_finite(rho)) then
+                  s_val = -(beta0*beta0 - rho*rho)
+                  if (ieee_is_finite(s_val)) then
+                     if (present(slope_out)) slope_out = s_val
+                     if (present(has_slope)) has_slope = .true.
+                  end if
+               end if
                exit
             end if
          end if
@@ -176,7 +206,14 @@ contains
          ! The next cycle is measured from this residual: after dropped columns the estimate
          ! rho belongs to a step that was not taken
          rho_prev_restart = beta
-         if (beta < tol) exit
+         if (beta < tol) then
+            s_val = -blocked_dot(rhs_flat, self%workspace%ws_w, self%team_size())
+            if (ieee_is_finite(s_val)) then
+               if (present(slope_out)) slope_out = s_val
+               if (present(has_slope)) has_slope = .true.
+            end if
+            exit
+         end if
          call start_cycle()
       end do
 
@@ -187,6 +224,7 @@ contains
       !> First basis vector from ws_r and its norm beta; zero Hessenberg matrix and
       !> rotated right-hand side beta e1
       subroutine start_cycle()
+         ncycles = ncycles + 1
          call divide_vector(self%workspace%ws_r, beta, self%workspace%ws_v(:, 1), self%team_size())
          self%workspace%ws_g = 0.0_wp
          self%workspace%ws_g(1) = beta

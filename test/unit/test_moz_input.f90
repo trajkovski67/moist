@@ -34,8 +34,13 @@ contains
       testsuite = [new_unittest("native_schemas", check_native_schemas), &
          & new_unittest("strict_keys", check_strict_keys), &
          & new_unittest("grid_groups", check_grid_groups), &
+         & new_unittest("molecular_presets", check_molecular_presets), &
+         & new_unittest("molecular_overrides", check_molecular_overrides), &
+         & new_unittest("molecular_bands", check_molecular_bands), &
          & new_unittest("molecular_partitions", check_molecular_partitions), &
          & new_unittest("radial_mappings", check_radial_mappings), &
+         & new_unittest("molecular_degree_bounds", check_molecular_degree_bounds), &
+         & new_unittest("radial_rules_and_policies", check_radial_rules_and_policies), &
          & new_unittest("invalid_grids", check_invalid_grids), &
          & new_unittest("water_presets", check_water_presets), &
          & new_unittest("construction", check_construction), &
@@ -184,6 +189,7 @@ contains
             & .and. input%grid%molecular%radial%npts == 24 .and. input%grid%molecular%radial%rmax == 8.0_wp &
             & .and. input%grid%molecular%radial%handymod_exponent == 0.7_wp &
             & .and. input%grid%molecular%radial%mapping == "linear" &
+            & .and. input%grid%molecular%angular%policy == "constant" &
             & .and. input%grid%molecular%angular%degree == 31 .and. input%grid%molecular%dr == 1.1_wp &
             & .and. input%grid%molecular%nufft_upsampfac == 1.5_wp &
             & .and. input%grid%molecular%partition == "ssf", "Grid groups lost their independent settings")
@@ -192,15 +198,266 @@ contains
          call check(error, input%grid%kind == trim(kinds(dim)) &
             & .and. input%grid%radial%dr == 0.015_wp .and. input%grid%cartesian%dr == 0.6_wp &
             & .and. input%grid%molecular%dr == 0.6_wp .and. input%grid%molecular%partition == "pvoronoi" &
+            & .and. input%grid%molecular%power_width == 1.0_wp &
+            & .and. input%grid%molecular%nufft_tolerance == 1.0e-6_wp &
             & .and. input%grid%molecular%radial%npts == 50 .and. input%grid%molecular%radial%rmax == 10.0_wp &
             & .and. input%grid%molecular%radial%handymod_exponent == 2.0_wp &
             & .and. input%grid%molecular%radial%mapping == "handymod" &
             & .and. input%grid%molecular%nufft_upsampfac == 0.0_wp &
+            & .and. input%grid%molecular%angular%policy == "constant" &
+            & .and. input%grid%molecular%angular%min_points == 0 &
+            & .and. input%grid%molecular%angular%max_points == 0 &
             & .and. input%grid%molecular%angular%degree == 35, &
             & "Grid defaults retained earlier input values")
          if (allocated(error)) return
       end do
    end subroutine check_grid_groups
+
+   !> The Fortran selector and the two file formats produce the same settings.
+   subroutine check_molecular_presets(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(moist_error), allocatable :: err
+      type(model_moz_3d_input_type) :: input, copy
+      character(len=*), parameter :: path = "moist-test-moz-presets.toml", json = "moist-test-moz-presets.json"
+      character(len=*), parameter :: names(*) = [character(len=9) :: "coarse", "default", "fine", "ultrafine"]
+      integer, parameter :: shells(*) = [64, 64, 80, 96]
+      real(wp), parameter :: radii(*) = [24.0_wp, 24.0_wp, 30.0_wp, 36.0_wp]
+      real(wp), parameter :: outer(*) = [1.45_wp, 1.00_wp, 1.00_wp, 0.70_wp]
+      real(wp), parameter :: limits(*) = [1.e-8_wp, 1.e-9_wp, 1.e-9_wp, 1.e-10_wp]
+      real(wp), parameter :: dr(*) = [0.60_wp, 0.60_wp, 0.55_wp, 0.50_wp]
+      integer :: i, unit
+
+      call input%init_defaults()
+      input%potential%charges = [character(len=24) :: "none"]
+      input%uv%closure = "KH"
+      input%uv%correction = "PC+"
+      do i = 1, size(names)
+         input%uv%inner_precision = "fp64"
+         call input%set_molecular_preset(names(i), err)
+         if (.not. allocated(err)) call input%validate(err)
+         call check_moist_error(error, err)
+         if (allocated(error)) return
+         call check(error, input%grid%kind == "molecular" .and. input%uv%closure == "KH" .and. &
+            & input%uv%correction == "PC+" .and. input%uv%solver%name == "JFNK" .and. &
+            & input%uv%precond == "cartesian-aux" .and. input%uv%precond_aux_n == 0 .and. &
+            & input%uv%inner_precision == "fp32" .and. input%uv%aux_precision == "auto" .and. .not. input%uv%aux_verify .and. &
+            & input%uv%precond_coarse_n == 0 .and. input%uv%precond_inner_max_iter == 8 .and. &
+            & input%uv%precond_inner_rtol == 0.005_wp .and. input%uv%aux_guess == "auto" .and. &
+            & input%uv%jvp_tol == 1.0e-3_wp .and. input%uv%solvent%tolerance == 1.0e-11_wp, &
+            & "Preset lost UV settings or changed the physical model")
+         if (allocated(error)) return
+         associate (grid => input%grid%molecular)
+            call check(error, grid%dr == dr(i) .and. grid%radial%npts == shells(i) .and. &
+               & grid%radial%rmax == radii(i) .and. grid%radial%mapping == "stretched" .and. &
+               & grid%angular%policy == "arc" .and. grid%power_width == 6.0_wp .and. &
+               & grid%angular%max_points == merge(2354, 5810, i == 1) .and. grid%angular%spacing(4) == outer(i) .and. &
+               & grid%nufft_tolerance == merge(1.0e-6_wp, 1.0e-7_wp, i == 1) .and. input%uv%tolerance == limits(i), &
+               & "Wrong molecular preset resolution")
+         end associate
+         if (allocated(error)) return
+         open (newunit=unit, file=path, status="replace", action="write")
+         write (unit, "(a)") 'potential.charges = "none"', &
+         & 'closure = "KH"', "[grid.molecular]", 'preset = "'//trim(names(i))//'"'
+         close (unit)
+         call copy%read_file(path, err)
+         call remove_input(path)
+         if (.not. allocated(err)) call copy%write_file(json, err)
+         if (.not. allocated(err)) call copy%read_file(json, err)
+         call remove_input(json)
+         call check_moist_error(error, err)
+         if (allocated(error)) return
+         call check(error, copy%grid%kind == "molecular" .and. copy%uv%precond == input%uv%precond .and. &
+            & copy%uv%inner_precision == input%uv%inner_precision .and. &
+            & copy%uv%tolerance == input%uv%tolerance .and. copy%grid%molecular%dr == input%grid%molecular%dr .and. &
+            & copy%uv%solver%jfnk%eta0 == 0.5_wp .and. input%uv%solver%jfnk%eta0 == 0.5_wp .and. &
+            & all(copy%grid%molecular%angular%spacing == input%grid%molecular%angular%spacing) .and. &
+            & copy%grid%molecular%angular%policy == "arc" .and. copy%grid%molecular%radial%mapping == "stretched", &
+            & "Molecular preset changed in a TOML to JSON round trip")
+         if (allocated(error)) return
+      end do
+      call input%set_molecular_preset("fine-extra", err)
+      call check(error, allocated(err) .and. input%grid%molecular%radial%npts == shells(4), &
+         & "Invalid preset changed the preceding settings")
+   end subroutine check_molecular_presets
+
+   !> Ordered registration must respect explicit values, including compiled defaults.
+   subroutine check_molecular_overrides(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(moist_error), allocatable :: err
+      type(model_moz_3d_input_type) :: input
+      type(model_moz_1d_input_type) :: radial
+      character(len=*), parameter :: path = "moist-test-moz-preset-overrides.toml"
+      character(len=*), parameter :: bad(*) = [character(len=96) :: 'grid.molecular.preset = ""', &
+         & 'grid.molecular.preset = "ultrafiner"', "grid.molecular.preset = 2", &
+         & 'grid.kind = "cartesian"', "solver.jfnk.precond_aux_n = 13", &
+         & 'solver.jfnk.inner_precision = "fp16"', &
+         & "grid.molecular.nufft_tolerance = -1.0", "grid.molecular.unknown = 3", &
+         & 'solver = { name = "diis", jfnk.precond = "cartesian-aux" }']
+      integer :: i, unit
+
+      open (newunit=unit, file=path, status="replace", action="write")
+      write (unit, "(a)") 'potential.charges = "none"', &
+         & 'closure = "PSE3"', "[convergence]", "maxiter = 78", "tolerance = 4e-9", &
+         & 'aux_guess = "off"', "[solver.jfnk]", "precond_aux_n = 80", "precond_coarse_n = 40", &
+         & 'inner_precision = "FP64"', &
+         & "precond_inner_rtol = 0.1", "aux_verify = true", "jvp_tol = 0.0", "[grid.molecular]", &
+         & "dr = 0.6", 'preset = "FiNe"', "nufft_tolerance = 1e-8", "[grid.molecular.radial]", &
+         & "npts = 50", "rmax = 19.0", "[grid.molecular.angular]", "degree = 17", &
+         & "[solvent.convergence]", "tolerance = 3e-11"
+      close (unit)
+      call input%read_file(path, err)
+      if (.not. allocated(err)) call input%write_file(path, err)
+      if (.not. allocated(err)) call input%read_file(path, err)
+      call remove_input(path)
+      call check_moist_error(error, err)
+      if (allocated(error)) return
+      call check(error, input%uv%maxiter == 78 .and. input%uv%tolerance == 4.0e-9_wp .and. &
+         & input%uv%aux_guess == "off" .and. input%uv%precond_aux_n == 80 .and. input%uv%precond_coarse_n == 40 .and. &
+         & input%uv%precond_inner_rtol == 0.1_wp .and. input%uv%aux_verify .and. input%uv%jvp_tol == 0.0_wp .and. &
+         & input%uv%inner_precision == "fp64" .and. &
+         & input%uv%solvent%tolerance == 3.0e-11_wp, "Explicit solver controls lost to preset")
+      if (allocated(error)) return
+      associate (grid => input%grid%molecular)
+         call check(error, grid%dr == 0.6_wp .and. grid%radial%npts == 50 .and. grid%radial%rmax == 19.0_wp .and. &
+            & grid%nufft_tolerance == 1.0e-8_wp .and. grid%angular%policy == "constant" .and. &
+            & grid%angular%degree == 17 .and. grid%angular%min_points == 0, "Explicit grid controls lost to preset")
+      end associate
+      if (allocated(error)) return
+      open (newunit=unit, file=path, status="replace", action="write")
+      write (unit, "(a)") 'potential.charges = "none"', &
+         & 'grid.molecular.preset = "default"', 'solver.name = "diis"'
+      close (unit)
+      call input%read_file(path, err)
+      call check_moist_error(error, err)
+      if (allocated(error)) return
+      call check(error, input%uv%precond == "none", "DIIS inherited an unsupported preconditioner")
+      if (allocated(error)) return
+      call radial%read_file(path, err)
+      call remove_input(path)
+      call check(error, allocated(err), "1D accepted a 3D molecular preset")
+      if (allocated(error)) return
+      do i = 1, 2
+         open (newunit=unit, file=path, status="replace", action="write")
+         write (unit, "(a)") 'potential.charges = "none"', 'grid.molecular.preset = "default"', 'closure = "hnc"'
+         if (i == 2) write (unit, "(a)") "solver.jfnk.eta0 = 0.2"
+         close (unit)
+         call input%read_file(path, err)
+         call remove_input(path)
+         call check_moist_error(error, err)
+         if (allocated(error)) return
+         call check(error, input%uv%solver%jfnk%eta0 == merge(0.1_wp, 0.2_wp, i == 1), &
+            & "Incorrect initial forcing term for HNC")
+         if (allocated(error)) return
+      end do
+      do i = 1, size(bad)
+         open (newunit=unit, file=path, status="replace", action="write")
+         write (unit, "(a)") 'potential.charges = "none"'
+         if (i > 3) write (unit, "(a)") 'grid.molecular.preset = "default"'
+         write (unit, "(a)") trim(bad(i))
+         close (unit)
+         call input%read_file(path, err)
+         call remove_input(path)
+         call check(error, allocated(err), "Invalid molecular preset accepted: "//trim(bad(i)))
+         if (allocated(error)) return
+      end do
+      open (newunit=unit, file=path, status="replace", action="write")
+      write (unit, "(a)") 'potential.charges = "none"', &
+         & 'grid.kind = "cartesian"'
+      close (unit)
+      call input%read_file(path, err)
+      call remove_input(path)
+      call check_moist_error(error, err)
+      if (allocated(error)) return
+      call check(error, input%uv%precond == "none" .and. input%grid%kind == "cartesian", &
+         & "A preset leaked into another input")
+   end subroutine check_molecular_overrides
+
+   !> Changing a preset's shell policy must not carry over unrelated bands.
+   subroutine check_molecular_bands(error)
+      use moist_utils_prettyprint, only: prettyprinter, new_prettyprinter
+      use test_helpers, only: read_printout, printed_entry
+      type(error_type), allocatable, intent(out) :: error
+      type(moist_error), allocatable :: err
+      type(model_moz_3d_input_type) :: input
+      class(moist_math_grid_3d_type), allocatable :: grid
+      character(len=*), parameter :: path = "moist-test-moz-bands.toml"
+      character(len=*), parameter :: json = "moist-test-moz-bands.json"
+      type(prettyprinter) :: pp
+      character(len=128) :: lines(16)
+      integer :: i, unit, nline
+
+      call input%init_defaults()
+      call input%set_molecular_preset("coarse", err)
+      call check_moist_error(error, err)
+      if (allocated(error)) return
+      associate (a => input%grid%molecular%angular)
+         call a%set_policy("sector", err)
+         a%degrees = [35]
+         if (.not. allocated(err)) call a%validate(err)
+         call check_moist_error(error, err)
+         if (allocated(error)) return
+         call check(error, .not. allocated(a%edges) .and. a%min_points == 0 .and. a%max_points == 0, &
+            & "Sector inherited arc bands or point bounds")
+         if (allocated(error)) return
+
+         ! Explicit edges still require a matching number of degrees.
+         a%edges = [2.0_wp]
+         call a%validate(err)
+         call check(error, allocated(err), "Ignored an explicit sector edge")
+         if (allocated(error)) return
+         a%degrees = [7, 17]
+         a%min_points = 6
+         call a%set_policy("sector", err)
+         if (.not. allocated(err)) call a%validate(err)
+         call check_moist_error(error, err)
+         if (allocated(error)) return
+         open (newunit=unit, status="scratch", action="readwrite")
+         pp = new_prettyprinter(unit=unit, fmt_int="i3.3")
+         call a%print_table(pp)
+         call read_printout(unit, lines, nline)
+         close (unit)
+         call check(error, printed_entry(lines, "degrees(1)", "007") .and. printed_entry(lines, "degrees(2)", "017") &
+            & .and. printed_entry(lines, "edges(1)", "2.000000") .and. a%min_points == 6, &
+            & "Angular table lost the integer degrees, real edges or explicit bounds")
+         if (allocated(error)) return
+         call a%set_policy("unknown", err)
+         call check(error, allocated(err) .and. a%policy == "sector", "Invalid policy replaced the active policy")
+         if (allocated(error)) return
+      end associate
+
+      do i = 1, 3
+         open (newunit=unit, file=path, status="replace", action="write")
+         write (unit, "(a)") 'potential.charges = "none"', &
+         & "[grid.molecular]", 'preset = "coarse"', "[grid.molecular.radial]", &
+            & 'mapping = "linear"', "handymod_exponent = 0.0", "[grid.molecular.angular]"
+         select case (i)
+         case (1)
+            write (unit, "(a)") 'policy = "arc"', "spacing = [0.42]", "min_points = 0", "max_points = 0"
+         case (2)
+            write (unit, "(a)") 'policy = "sector"', "degrees = [35]"
+         case default
+            write (unit, "(a)") 'policy = "sector"', "degrees = [7, 17, 23, 35]"
+         end select
+         close (unit)
+         call input%read_file(path, err)
+         call remove_input(path)
+         if (i == 3) then
+            call check(error, allocated(err), "Sectors implicitly reused four preset bands")
+            return
+         end if
+         if (.not. allocated(err)) call input%write_file(json, err)
+         if (.not. allocated(err)) call input%read_file(json, err)
+         call remove_input(json)
+         if (.not. allocated(err)) call new_spatial_grid(input%grid, grid, err)
+         call check_moist_error(error, err)
+         if (allocated(error)) return
+         associate (a => input%grid%molecular%angular)
+            call check(error, .not. allocated(a%edges) .and. a%min_points == 0 .and. a%max_points == 0, &
+               & "Single band or zero bounds were lost upon re-reading the preset")
+         end associate
+         if (allocated(error)) return
+      end do
+   end subroutine check_molecular_bands
 
    !> Build all molecular partitions from input and retain their controls through a round trip
    !>
@@ -243,6 +500,9 @@ contains
          if (.not. allocated(err)) call new_spatial_grid(input%grid, grid, err)
          if (.not. allocated(err)) call grid%update(mol, err)
          call check_moist_error(error, err)
+         if (allocated(error)) return
+         call check(error, input%grid%molecular%radial%mapping == "handymod", &
+            & "An exponent without a mapping must select HandyMod")
          if (allocated(error)) return
          select type (grid)
          type is (moist_math_grid_3d_molecular_type)
@@ -345,6 +605,232 @@ contains
          deallocate (grid)
       end do
    end subroutine check_radial_mappings
+
+   !> The arc floor and cap must not constrain fixed degrees unless requested.
+   !>
+   !> @param[out] error Test failure
+   subroutine check_molecular_degree_bounds(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(moist_error), allocatable :: err
+      type(model_moz_3d_input_type) :: input
+      class(moist_math_grid_3d_type), allocatable :: grid
+      type(structure_type) :: mol
+      integer :: unit, stat, i
+      character(len=*), parameter :: settings(*) = [character(len=54) :: &
+         & '"degree": 3', '"degree": 35', '"degree": 101', &
+         & '"policy": "constant", "degree": 131', &
+         & '"degree": 3, "min_points": 50, "max_points": 50']
+      integer, parameter :: expected(*) = [3, 35, 101, 131, 11]
+      character(len=*), parameter :: path = "moist-test-moz-input-degrees.json"
+
+      call new(mol, [8], reshape([0.0_wp, 0.0_wp, 0.0_wp], [3, 1]))
+      do i = 1, size(settings)
+         open (newunit=unit, file=path, status="replace", action="write", iostat=stat)
+         call check(error, stat, 0)
+         if (allocated(error)) return
+         write (unit, "(a)", iostat=stat) '{"potential": {"charges": "none"},', &
+            & '"grid": {"kind": "molecular", "molecular": {', &
+            & '"radial": {"npts": 2, "rmax": 6.0}, "angular": {'//trim(settings(i))//"}}}}"
+         close (unit)
+         call check(error, stat, 0)
+         if (allocated(error)) return
+         call input%read_file(path, err)
+         call remove_input(path)
+         if (.not. allocated(err)) call new_spatial_grid(input%grid, grid, err)
+         if (.not. allocated(err)) call grid%update(mol, err)
+         call check_moist_error(error, err)
+         if (allocated(error)) return
+         select type (grid)
+         type is (moist_math_grid_3d_molecular_type)
+            call check(error, all(grid%shell_degree == expected(i)), "Wrong Lebedev degree for "//trim(settings(i)))
+         class default
+            call check(error, .false., "Expected molecular grid")
+         end select
+         if (allocated(error)) return
+         deallocate (grid)
+      end do
+   end subroutine check_molecular_degree_bounds
+
+   !> Construct molecular grids with becke/knowles mappings, all radial rules, and arc/sector shell policies
+   !>
+   !> @param[out] error Test failure
+   subroutine check_radial_rules_and_policies(error)
+      !> Test failure
+      type(error_type), allocatable, intent(out) :: error
+      type(moist_error), allocatable :: err
+      type(model_moz_3d_input_type) :: input
+      class(moist_math_grid_3d_type), allocatable :: grid
+      type(structure_type) :: mol
+      integer :: unit, stat, first, last
+      character(len=*), parameter :: path = "moist-test-moz-input-radial-policies.toml"
+      character(len=*), parameter :: json_path = "moist-test-moz-input-radial-policies.json"
+
+      call new(mol, [1, 8], reshape([0.0_wp, 0.0_wp, 0.0_wp, 1.5_wp, 0.0_wp, 0.0_wp], [3, 2]))
+
+      ! 1) Knowles mapping + gauss_legendre rule + arc shell policy + TOML/JSON round trip
+      open (newunit=unit, file=path, status="replace", action="write", iostat=stat)
+      call check(error, stat, 0)
+      if (allocated(error)) return
+      write (unit, "(a)", iostat=stat) "[potential]", 'charges = "none"', &
+         & "[grid]", 'kind = "molecular"', &
+         & "[grid.molecular.radial]", 'rule = "gauss_legendre"', 'mapping = "knowles"', &
+         & "npts = 16", "rmax = 8.0", "knowles_k = 3.0", "knowles_scale = 4.0", &
+         & "[grid.molecular.angular]", 'policy = "arc"', "edges = [3.0]", "spacing = [0.8, 1.5]", &
+         & "min_points = 26", "max_points = 434"
+      call check(error, stat, 0)
+      if (allocated(error)) return
+      close (unit)
+      call input%read_file(path, err)
+      call remove_input(path)
+      if (.not. allocated(err)) call input%write_file(json_path, err)
+      if (.not. allocated(err)) call input%read_file(json_path, err)
+      call remove_input(json_path)
+      if (.not. allocated(err)) call new_spatial_grid(input%grid, grid, err)
+      if (.not. allocated(err)) call grid%update(mol, err)
+      call check_moist_error(error, err)
+      if (allocated(error)) return
+      select type (grid)
+      type is (moist_math_grid_3d_molecular_type)
+         call check(error, maxval(grid%shell_r) <= 8.0_wp + 1.0e-12_wp, "Knowles shells exceeded rmax cutoff")
+         if (allocated(error)) return
+         call check(error, minval(grid%shell_npts) >= 26 .and. maxval(grid%shell_npts) <= 434, &
+            & "Arc shell policy did not respect min_points/max_points")
+         if (allocated(error)) return
+         call check(error, minval(grid%shell_npts) < maxval(grid%shell_npts), &
+            & "Arc shell policy produced constant angular counts")
+      class default
+         call check(error, .false., "Expected molecular grid")
+      end select
+      if (allocated(error)) return
+      deallocate (grid)
+
+      ! 2) Becke mapping (fixed scale & radius_factor) + chebyshev2 rule + sector shell policy
+      open (newunit=unit, file=path, status="replace", action="write", iostat=stat)
+      call check(error, stat, 0)
+      if (allocated(error)) return
+      write (unit, "(a)", iostat=stat) "[potential]", 'charges = "none"', &
+         & "[grid]", 'kind = "molecular"', &
+         & "[grid.molecular.radial]", 'rule = "chebyshev2"', 'mapping = "becke"', &
+         & "npts = 16", "rmax = 6.0", "becke_radius_factor = 0.5", &
+         & "[grid.molecular.angular]", 'policy = "sector"', "edges = [2.0]", "degrees = [7, 17]"
+      call check(error, stat, 0)
+      if (allocated(error)) return
+      close (unit)
+      call input%read_file(path, err)
+      call remove_input(path)
+      if (.not. allocated(err)) call new_spatial_grid(input%grid, grid, err)
+      if (.not. allocated(err)) call grid%update(mol, err)
+      call check_moist_error(error, err)
+      if (allocated(error)) return
+      select type (grid)
+      type is (moist_math_grid_3d_molecular_type)
+         first = grid%atom_shell_offset(1)
+         last = grid%atom_shell_offset(2) - 1
+         call check(error, maxval(grid%shell_r) <= 6.0_wp + 1.0e-12_wp, "Becke shells exceeded rmax cutoff")
+         if (allocated(error)) return
+         call check(error, minval(grid%shell_degree(first:last)) == 7 .and. &
+            & maxval(grid%shell_degree(first:last)) == 17, "Sector shell policy degrees mismatch")
+      class default
+         call check(error, .false., "Expected molecular grid")
+      end select
+      if (allocated(error)) return
+      deallocate (grid)
+
+      ! 3) Stretched two-zone mapping + single-band arc policy with explicit empty edges
+      open (newunit=unit, file=path, status="replace", action="write", iostat=stat)
+      call check(error, stat, 0)
+      if (allocated(error)) return
+      write (unit, "(a)", iostat=stat) "[potential]", 'charges = "none"', &
+         & "[grid]", 'kind = "molecular"', &
+         & "[grid.molecular.radial]", 'mapping = "stretched"', "npts = 20", "rmax = 24.0", &
+         & "stretched_ratio = 2.5", "stretched_transition = 0.55", "stretched_width = 0.12", &
+         & "[grid.molecular.angular]", 'policy = "arc"', "edges = []", "spacing = [1.0]", &
+         & "min_points = 14", "max_points = 302"
+      call check(error, stat, 0)
+      if (allocated(error)) return
+      close (unit)
+      call input%read_file(path, err)
+      call remove_input(path)
+      if (.not. allocated(err)) call new_spatial_grid(input%grid, grid, err)
+      if (.not. allocated(err)) call grid%update(mol, err)
+      call check_moist_error(error, err)
+      if (allocated(error)) return
+      select type (grid)
+      type is (moist_math_grid_3d_molecular_type)
+         first = grid%atom_shell_offset(1)
+         last = grid%atom_shell_offset(2) - 1
+         call check(error, (grid%shell_r(last) - grid%shell_r(last - 1)) > &
+            & 1.5_wp*(grid%shell_r(first + 1) - grid%shell_r(first)), &
+            & "Stretched mapping did not widen outer radial spacing")
+      class default
+         call check(error, .false., "Expected molecular grid")
+      end select
+      if (allocated(error)) return
+      deallocate (grid)
+
+      ! 4) Files without a preset retain the original PR grid
+      open (newunit=unit, file=path, status="replace", action="write", iostat=stat)
+      call check(error, stat, 0)
+      if (allocated(error)) return
+      write (unit, "(a)", iostat=stat) "[potential]", 'charges = "none"', "[grid]", 'kind = "molecular"'
+      call check(error, stat, 0)
+      if (allocated(error)) return
+      close (unit)
+      call input%read_file(path, err)
+      call remove_input(path)
+      if (.not. allocated(err)) call new_spatial_grid(input%grid, grid, err)
+      if (.not. allocated(err)) call grid%update(mol, err)
+      call check_moist_error(error, err)
+      if (allocated(error)) return
+      select type (grid)
+      type is (moist_math_grid_3d_molecular_type)
+         call check(error, grid%ngrid > 0 .and. all(grid%nrad_per_atom == 50) .and. &
+            & grid%get_power_width() == 1.0_wp .and. grid%get_nufft_tol() == 1.0e-6_wp, &
+            & "A file without a preset changed its molecular grid")
+      class default
+         call check(error, .false., "Expected molecular grid")
+      end select
+      if (allocated(error)) return
+      deallocate (grid)
+
+      ! Reject mismatched arc spacing length
+      open (newunit=unit, file=path, status="replace", action="write", iostat=stat)
+      call check(error, stat, 0)
+      if (allocated(error)) return
+      write (unit, "(a)", iostat=stat) "[grid.molecular.angular]", 'policy = "arc"', "spacing = [0.5, 0.6]"
+      call check(error, stat, 0)
+      if (allocated(error)) return
+      close (unit)
+      call input%read_file(path, err)
+      call remove_input(path)
+      call check(error, allocated(err), "Accepted mismatched arc spacing length")
+      if (allocated(error)) return
+
+      ! Reject unknown rule
+      open (newunit=unit, file=path, status="replace", action="write", iostat=stat)
+      call check(error, stat, 0)
+      if (allocated(error)) return
+      write (unit, "(a)", iostat=stat) "[grid.molecular.radial]", 'rule = "simpson"'
+      call check(error, stat, 0)
+      if (allocated(error)) return
+      close (unit)
+      call input%read_file(path, err)
+      call remove_input(path)
+      call check(error, allocated(err), "Accepted unknown radial rule")
+      if (allocated(error)) return
+
+      call input%init_defaults()
+      call check(error, input%grid%molecular%radial%rule == "midpoint" .and. &
+         & input%grid%molecular%radial%mapping == "handymod" .and. &
+         & input%grid%molecular%angular%policy == "constant" .and. &
+         & allocated(input%grid%molecular%angular%edges) .and. &
+         & allocated(input%grid%molecular%angular%spacing) .and. &
+         & size(input%grid%molecular%angular%edges) == 3 .and. &
+         & size(input%grid%molecular%angular%spacing) == 4 .and. &
+         & .not. allocated(input%grid%molecular%angular%degrees) .and. &
+         & .not. allocated(input%grid%molecular%radial%becke_scale), &
+         & "Defaults did not restore expected molecular grid settings")
+   end subroutine check_radial_rules_and_policies
 
    !> Reject invalid partition controls, grid sizes, thresholds and obsolete flat keys
    !>

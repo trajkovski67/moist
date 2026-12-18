@@ -15,13 +15,14 @@
 !>   nonzero on a negative extent or if the ducc0 backend failed (allocation
 !>   failure or an exception caught at the C++ boundary); callers must check it
 module moist_math_fft
-   use, intrinsic :: iso_c_binding, only: c_int, c_double, c_double_complex
+   use, intrinsic :: iso_c_binding, only: c_int, c_float, c_float_complex, c_double, c_double_complex
    implicit none(type, external)
    private
 
    public :: moist_fft_c2c_3d, moist_fft_r2c_3d, moist_fft_c2r_3d
    public :: moist_fft_c2c_3d_pass, moist_fft_c2c_3d_pass_inplace
    public :: moist_fft_r2c_3d_batch, moist_fft_c2r_3d_batch
+   public :: moist_fft_r2c_3d_batch_f32, moist_fft_c2r_3d_batch_f32
    public :: moist_fft_dst4
    public :: moist_fft_release_threads
 
@@ -82,6 +83,66 @@ module moist_math_fft
          !> Backend status, zero on success, nonzero if the backend failed
          integer(c_int) :: status
       end function moist_fft_c2r_3d_batch
+
+      !> Single-precision batched 3D real-to-complex transform with explicit worker count
+      !>
+      !> @param[in] n0  Spatial extent, slowest-varying
+      !> @param[in] n1  Spatial extent, middle
+      !> @param[in] n2  Spatial extent, fastest-varying
+      !> @param[in] nb  Number of sites
+      !> @param[in] input  Contiguous input fields, preserved on return
+      !> @param[out] output  Transformed fields
+      !> @param[in] fct  Fourier normalization
+      !> @param[in] nthreads  Worker count, at least one
+      function moist_fft_r2c_3d_batch_f32(n0, n1, n2, nb, input, output, fct, nthreads) &
+         & result(status) bind(C, name="moist_fft_r2c_3d_batch_f32")
+         import :: c_int, c_float, c_float_complex
+         implicit none(type, external)
+         !> Spatial extents and batch size
+         integer(c_int), value, intent(in) :: n0, n1, n2, nb
+         !> Input fields
+         ! allow(assumed-size)
+         real(c_float), intent(in) :: input(*)
+         !> Output fields
+         ! allow(assumed-size)
+         complex(c_float_complex), intent(out) :: output(*)
+         !> Normalization factor
+         real(c_float), value, intent(in) :: fct
+         !> Number of workers
+         integer(c_int), value, intent(in) :: nthreads
+         !> Backend status, zero on success, nonzero if the backend failed
+         integer(c_int) :: status
+      end function moist_fft_r2c_3d_batch_f32
+
+      !> Single-precision batched 3D complex-to-real transform; destroys input
+      !>
+      !> @param[in] n0  Spatial extent, slowest-varying
+      !> @param[in] n1  Spatial extent, middle
+      !> @param[in] n2  Spatial extent, fastest-varying
+      !> @param[in] nb  Number of sites
+      !> @param[in,out] input  Contiguous input fields, destroyed on return
+      !> @param[out] output  Transformed fields
+      !> @param[in] fct  Fourier normalization
+      !> @param[in] nthreads  Worker count, at least one
+      function moist_fft_c2r_3d_batch_f32(n0, n1, n2, nb, input, output, fct, nthreads) &
+         & result(status) bind(C, name="moist_fft_c2r_3d_batch_f32")
+         import :: c_int, c_float, c_float_complex
+         implicit none(type, external)
+         !> Spatial extents and batch size
+         integer(c_int), value, intent(in) :: n0, n1, n2, nb
+         !> Input fields, used as scratch
+         ! allow(assumed-size)
+         complex(c_float_complex), intent(inout) :: input(*)
+         !> Output fields
+         ! allow(assumed-size)
+         real(c_float), intent(out) :: output(*)
+         !> Normalization factor
+         real(c_float), value, intent(in) :: fct
+         !> Number of workers
+         integer(c_int), value, intent(in) :: nthreads
+         !> Backend status, zero on success, nonzero if the backend failed
+         integer(c_int) :: status
+      end function moist_fft_c2r_3d_batch_f32
 
       !> 3D complex-to-complex transform of a column-major field
       !>

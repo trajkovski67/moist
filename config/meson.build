@@ -4,6 +4,15 @@ cc = meson.get_compiler('c')
 cxx = meson.get_compiler('cpp')
 fc_id = fc.get_id()
 
+# Meson does not track Fortran INCLUDE files as object dependencies. Copy
+# the parent source when its depend_files change and let the compiler
+# resolve INCLUDE in the original source directory.
+copy_fortran_source = [
+  import('python').find_installation(), '-c',
+  'import shutil, sys; shutil.copyfile(*sys.argv[1:])',
+  '@INPUT@', '@OUTPUT@',
+]
+
 # Treat Intel LLVM and Windows (MSVC-style) Intel compilers as standard Intel compiler
 if fc_id in ['intel-llvm', 'intel-cl', 'intel-llvm-cl']
   fc_id = 'intel'

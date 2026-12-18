@@ -144,6 +144,8 @@ module moist_model_moz_potential
       procedure :: natom => potential_natom
       !> Whether the potential is updated
       procedure :: is_updated => potential_is_updated
+      !> Whether the host supplies an EC electrostatic potential
+      procedure :: has_ec => potential_has_ec
       !> Change stamp of terms, update or settings; derived results compare it
       procedure :: generation => potential_generation
       !> Resolved per-atom data of the latest update
@@ -739,5 +741,21 @@ module moist_model_moz_potential
       end subroutine potential_compute_adjoint_3d
 
    end interface
+
+contains
+
+   pure logical function potential_has_ec(self) result(has)
+      class(moz_potential_type), intent(in) :: self
+      integer :: i
+
+      has = .false.
+      do i = 1, self%n_terms()
+         select type (term => self%slots(i)%term)
+         class is (ec_charges_type)
+            has = .true.
+            return
+         end select
+      end do
+   end function potential_has_ec
 
 end module moist_model_moz_potential

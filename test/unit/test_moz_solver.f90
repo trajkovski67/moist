@@ -14,6 +14,7 @@ module test_moz_solver
       & moist_model_moz_solver_parameters_type, moist_model_moz_solver_iteration_type, &
       & moist_model_moz_solver_deflation_type, new_solver, run_iterations, solve_adjoint, &
       & adjoint_parameters => moist_model_moz_solver_jfnk_adjoint_parameters_type
+   use moist_model_moz_solver_core_evaluator, only: single_cycle_type
    use moist_model_moz_solver_jfnk, only: moist_model_moz_solver_jfnk_type, new_jfnk_solver, &
       & jfnk_parameters => moist_model_moz_solver_jfnk_parameters_type
    use moist_model_moz_solver_picard, only: moist_model_moz_solver_picard_type, new_picard_solver, &
@@ -36,6 +37,13 @@ module test_moz_solver
    contains
       procedure :: residual => identity_residual
    end type identity_evaluator_type
+
+   !> Stand-in for a mixed precision update on the identity equation.
+   type, extends(single_cycle_type) :: test_cycle_type
+      integer :: mode = 0, calls = 0
+   contains
+      procedure :: solve => test_cycle_solve
+   end type test_cycle_type
 
    !> Small nonsymmetric problem with controlled callback failures
    type, extends(moist_model_moz_solver_evaluator_type) :: linear_evaluator_type
@@ -208,6 +216,9 @@ contains
          & new_unittest("jfnk_nonlinear", test_jfnk_nonlinear), &
          & new_unittest("jfnk_preconditioner", test_jfnk_preconditioner), &
          & new_unittest("jfnk_flexible", test_jfnk_flexible), &
+         & new_unittest("jfnk_single_retry", test_jfnk_single_retry), &
+         & new_unittest("jfnk_single_workspace", test_jfnk_single_workspace), &
+         & new_unittest("jfnk_single_kernels", test_jfnk_single_kernels), &
          & new_unittest("jfnk_flexible_not_ready", test_jfnk_flexible_not_ready), &
          & new_unittest("jfnk_flexible_rank", test_jfnk_flexible_rank), &
          & new_unittest("jfnk_flexible_restart", test_jfnk_flexible_restart), &
@@ -1667,6 +1678,37 @@ contains
       call ctx%delete()
    end subroutine test_jfnk_preconditioner
 
+   !> A sparse trial may have a finite squared norm even when an equally
+   !> large value in every row would overflow. Check both reduction paths.
+   subroutine check_trial_norm_range(error)
+      use, intrinsic :: ieee_arithmetic, only: ieee_get_flag, ieee_set_flag, ieee_overflow
+      use moist_model_moz_solver_jfnk_kernels, only: field_square_sum, parallel_vector_size
+      type(error_type), allocatable, intent(out) :: error
+      real(wp), parameter :: large = 0.5_wp*sqrt(huge(1.0_wp))
+      integer, parameter :: rows(*) = [8, parallel_vector_size + 1]
+      real(wp), allocatable :: field(:, :)
+      real(wp) :: sparse, dense
+      logical :: previous, raised
+      integer :: i, n
+
+      do i = 1, size(rows)
+         n = rows(i)
+         allocate (field(n, 1), source=0.0_wp)
+         field(n, 1) = large
+         call ieee_get_flag(ieee_overflow, previous)
+         call ieee_set_flag(ieee_overflow, .false.)
+         sparse = field_square_sum(field, 2)
+         field(1:4, 1) = large
+         dense = field_square_sum(field, 2)
+         call ieee_get_flag(ieee_overflow, raised)
+         call ieee_set_flag(ieee_overflow, previous)
+         call check(error, .not. raised .and. sparse == large**2 .and. .not. ieee_is_finite(dense), &
+            & "line search must distinguish a finite merit from an overflowing trial")
+         if (allocated(error)) return
+         deallocate (field)
+      end do
+   end subroutine check_trial_norm_range
+
    !> Backtracking handles both increasing merit and infeasible trial fields
    subroutine test_jfnk_line_search(error)
       type(error_type), allocatable, intent(out) :: error
@@ -1682,6 +1724,8 @@ contains
       logical :: feasible
       integer :: mode
 
+      call check_trial_norm_range(error)
+      if (allocated(error)) return
       call new_context(ctx, nthreads=0, verbosity=0)
       evaluator%state => state
       do mode = 1, 2
@@ -2348,6 +2392,8 @@ contains
       jv = matmul(self%matrix, direction)
       if (self%jvp_mode == 2) jv = ieee_value(0.0_wp, ieee_quiet_nan)
       if (self%jvp_mode == 3) jv = 0.0_wp
+      ! Unit Arnoldi directions succeed. Only the small line-search product fails.
+      if (self%jvp_mode == 4 .and. maxval(abs(direction)) < 0.5_wp) feasible = .false.
    end subroutine linear_jvp
 
    !> Apply the exact transpose or the same controlled failures as the primal.
@@ -2989,6 +3035,8 @@ contains
    subroutine test_infeasible_jvp(error)
       !> Test failure information.
       type(error_type), allocatable, intent(out) :: error
+      type(linear_evaluator_type) :: linear
+      real(wp) :: x(2, 1), updated(2, 1), rmse
       !> Solver for a deliberately failing residual callback.
       type(moist_model_moz_solver_jfnk_type) :: solver
       !> Expected callback error.
@@ -3019,6 +3067,19 @@ contains
       call check(error, merr%message == "deliberately infeasible JVP")
       if (allocated(error)) return
       call check(error, iterations == 1 .and. all(delta == 0.0_wp))
+      if (allocated(error)) return
+
+      ! Failing to measure the slope must not require an O(1) decrease for tiny F.
+      solver = new_jfnk_solver(ctx, jfnk_parameters(restart=2, max_krylov=2, use_exact_jvp=.true., alpha_max=1.0_wp))
+      linear%matrix = reshape([2.0_wp, 0.0_wp, 0.0_wp, 2.0_wp], [2, 2])
+      linear%target = [1.0e-9_wp, -2.0e-9_wp]
+      linear%jvp_mode = 4
+      x = 0.0_wp
+      call solver%outer_step(linear, x, updated, rmse, feasible, merr)
+      call check(error, feasible .and. .not. allocated(merr), "failed slope product aborted a usable Newton step")
+      if (allocated(error)) return
+      call check(error, maxval(abs(updated(:, 1) - linear%target)) < 1.0e-20_wp .and. solver%nresidual_total == 2, &
+         & "residual-scaled slope must accept the full Newton step on the first trial")
       call ctx%delete()
    end subroutine test_infeasible_jvp
 
@@ -3406,6 +3467,213 @@ contains
       evaluator%target = [1.0_wp, 1.0_wp, 1.0_wp]
    end subroutine three_point_problem
 
+   !> Mode 0 succeeds, 1 fails before any product, 2 returns a direction
+   !> that fails Armijo, 3 satisfies Armijo with insufficient progress,
+   !> and 4 fails inside the cycle after one product.
+   subroutine test_cycle_solve(self, rhs, delta, m, eta, cgs2, iterations, slope, ok)
+      class(test_cycle_type), intent(inout) :: self
+      real(wp), intent(in) :: rhs(:), eta
+      real(wp), intent(out) :: delta(:), slope
+      integer, intent(in) :: m
+      logical, intent(in) :: cgs2
+      integer, intent(out) :: iterations
+      logical, intent(out) :: ok
+
+      self%calls = self%calls + 1
+      ok = self%mode /= 1 .and. m > 0 .and. eta > 0.0_wp
+      iterations = merge(1, 0, ok)
+      if (self%mode == 4) ok = .false.
+      slope = -dot_product(rhs, rhs)
+      delta = rhs
+      if (self%mode == 2) delta = -rhs
+      if (self%mode == 3) delta = 0.01_wp*rhs
+   end subroutine test_cycle_solve
+
+   !> A failed trial must reuse the original right-hand side and frozen
+   !> linearization. A closure transition cannot re-enable it mid-solve.
+   subroutine test_jfnk_single_retry(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(mctc_error), allocatable :: merr
+      type(moist_model_moz_solver_jfnk_type) :: solver
+      type(moist_model_moz_solver_statistics_type) :: stats
+      type(linear_evaluator_type) :: evaluator
+      type(flexible_preconditioner_type), target :: precond
+      type(test_cycle_type), target :: cycle
+      type(moist_context_type), target :: ctx
+      real(wp) :: gamma(2, 1), updated(2, 1), rmse
+      logical :: feasible
+      integer, target :: count
+      integer :: mode
+
+      call new_context(ctx, nthreads=1, verbosity=0)
+      evaluator%matrix = reshape([1.0_wp, 0.0_wp, 0.0_wp, 1.0_wp], [2, 2])
+      evaluator%linearizations => count
+      precond%inverse = evaluator%matrix
+      evaluator%single => cycle
+      gamma = 0.0_wp
+      do mode = 0, 4
+         cycle%mode = mode
+         cycle%calls = 0
+         cycle%failed = .false.
+         count = 0
+         precond%napplied = 0
+         solver = new_jfnk_solver(ctx, jfnk_parameters(restart=2, max_krylov=2))
+         call solver%set_preconditioner(precond)
+         call solver%outer_step(evaluator, gamma, updated, rmse, feasible, merr)
+         call check(error, feasible .and. .not. allocated(merr) .and. count == 1 .and. cycle%calls == 1 .and. &
+            & maxval(abs(updated(:, 1) - evaluator%target)) < 1.0e-12_wp, "retry lost the original Newton state")
+         if (allocated(error)) return
+         call check(error, (cycle%failed .eqv. (mode /= 0)) .and. precond%napplied == merge(0, 1, mode == 0) .and. &
+            & solver%nkrylov_total == merge(2, 1, mode >= 2), "unexpected retry or incorrect product accounting")
+         if (allocated(error)) return
+         call check(error, (allocated(solver%workspace%ws_v) .eqv. cycle%failed) .and. &
+            & (allocated(solver%workspace%ws_zbasis) .eqv. cycle%failed), &
+            & "FP64 bases should be allocated only for a retry")
+         if (allocated(error)) return
+         stats = solver%get_statistics()
+         call check(error, stats%ngmres == merge(2, 1, mode >= 2), "Newton step count omitted rejected GMRES work")
+         if (allocated(error)) return
+         call solver%begin_stage()
+         call solver%outer_step(evaluator, gamma, updated, rmse, feasible, merr)
+         call check(error, feasible .and. .not. allocated(merr) .and. cycle%calls == merge(2, 1, mode == 0), &
+            & "a failed cycle ran again after a stage transition")
+         if (allocated(error)) return
+         stats = solver%get_statistics()
+         call check(error, stats%ngmres == 1, "GMRES work carried over to the next Newton step")
+         if (allocated(error)) return
+      end do
+   end subroutine test_jfnk_single_retry
+
+   !> An FP32 adjoint drops idle FP64 directions without replacing the shared workspace.
+   !> A subsequent retry needs the full retained restart, even after recycling grows.
+   subroutine test_jfnk_single_workspace(error)
+      use, intrinsic :: iso_fortran_env, only: int64
+      type(error_type), allocatable, intent(out) :: error
+      type(mctc_error), allocatable :: merr
+      type(moist_model_moz_solver_jfnk_type) :: owner
+      type(linear_evaluator_type) :: evaluator
+      type(flexible_preconditioner_type), target :: precond
+      type(test_cycle_type), target :: cycle
+      type(moist_context_type), target :: ctx
+      type(adjoint_parameters) :: controls
+      real(wp) :: gamma(2, 1), updated(2, 1), rmse
+      real(wp), allocatable :: solution(:, :)
+      integer(int64) :: stamp
+      logical :: feasible
+
+      call new_context(ctx, nthreads=1, verbosity=0)
+      evaluator%matrix = reshape([1.0_wp, 0.0_wp, 0.0_wp, 1.0_wp], [2, 2])
+      precond%inverse = evaluator%matrix
+      owner = new_jfnk_solver(ctx, jfnk_parameters(restart=5, max_krylov=5, recycle=1))
+      call owner%set_preconditioner(precond)
+      ! A zero residual stops before precision selection, exposing any eager allocation.
+      gamma(:, 1) = evaluator%target
+      call owner%outer_step(evaluator, gamma, updated, rmse, feasible, merr)
+      call check(error, feasible .and. .not. allocated(merr) .and. .not. allocated(owner%workspace%ws_v), &
+         & "workspace setup allocated an Arnoldi basis before the inner solve")
+      if (allocated(error)) return
+      gamma = 0.0_wp
+      call owner%outer_step(evaluator, gamma, updated, rmse, feasible, merr)
+      call check(error, feasible .and. .not. allocated(merr))
+      if (allocated(error)) return
+      call check(error, allocated(owner%workspace%ws_v) .and. allocated(owner%workspace%ws_zbasis))
+      if (allocated(error)) return
+      stamp = owner%workspace%allocation_stamp()
+      controls = adjoint_parameters(restart=2, max_krylov=2)
+      call solve_adjoint(ctx, evaluator, updated, solution, merr, preconditioner=precond, &
+         & workspace_owner=owner, parameters=controls, transpose_cycle=cycle)
+      call check(error, .not. allocated(merr) .and. cycle%calls == 1 .and. .not. cycle%failed)
+      if (allocated(error)) return
+      call check(error, owner%workspace%allocation_stamp() == stamp .and. owner%workspace%capacity() == 5 .and. &
+         & .not. allocated(owner%workspace%ws_v) .and. .not. allocated(owner%workspace%ws_zbasis), &
+         & "FP32 adjoint should retain shared capacity without FP64 bases")
+      if (allocated(error)) return
+
+      owner%params%recycle = 2
+      evaluator%single => cycle
+      call owner%outer_step(evaluator, gamma, updated, rmse, feasible, merr)
+      call check(error, feasible .and. .not. allocated(merr) .and. cycle%calls == 2 .and. &
+         & owner%workspace%recycle_capacity() == 2 .and. .not. allocated(owner%workspace%ws_v), &
+         & "growing recycle storage allocated the deferred FP64 basis")
+      if (allocated(error)) return
+      cycle%mode = 1
+      call solve_adjoint(ctx, evaluator, updated, solution, merr, preconditioner=precond, &
+         & workspace_owner=owner, parameters=controls, transpose_cycle=cycle)
+      call check(error, .not. allocated(merr) .and. cycle%failed .and. allocated(owner%workspace%ws_v))
+      if (allocated(error)) return
+      call check(error, all(shape(owner%workspace%ws_v) == [2, 6]) .and. &
+         & maxval(abs(solution - updated)) < 1.0e-12_wp, "FP64 retry lost the larger primal restart or RHS")
+      call ctx%delete()
+   end subroutine test_jfnk_single_workspace
+
+   !> Check the FP32 block kernels against FP64 with one row in the final block.
+   !>
+   !> @param[out] error  Test failure
+   subroutine test_jfnk_single_kernels(error)
+      use, intrinsic :: ieee_arithmetic, only: ieee_get_flag, ieee_set_flag, ieee_overflow
+      use mctc_env, only: sp
+      use moist_model_moz_solver_jfnk_kernels_sp, only: parallel_vector_size, blocked_dot, blocked_norm, &
+         & project_basis, update_basis
+      type(error_type), allocatable, intent(out) :: error
+      integer, parameter :: n = parallel_vector_size + 1, m = 9, threads(*) = [1, 4]
+      real(wp), parameter :: tol = 1.0e-5_wp
+      real(sp), allocatable :: v(:, :), b(:), y(:, :)
+      real(sp) :: coeff(m), h(m, 2), dots(2)
+      real(wp), allocatable :: b_ref(:), y_ref(:)
+      real(wp) :: dot_ref, h_ref(m)
+      real(sp) :: small, large, too_large
+      logical :: previous, raised
+      integer :: i, j, k
+
+      allocate (v(n, m), b(n), y(n, 2))
+      do i = 1, n
+         b(i) = real(cos(0.0007_wp*i) + 0.05_wp, sp)
+      end do
+      b(n) = 4.0_sp
+      b_ref = real(b, wp)
+      dot_ref = dot_product(b_ref, b_ref)
+      y_ref = b_ref
+      do j = 1, m
+         do i = 1, n
+            v(i, j) = real(sin(0.00031_wp*i*j) + 0.1_wp, sp)
+         end do
+         coeff(j) = real(0.1_wp*j, sp)
+         h_ref(j) = dot_product(real(v(:, j), wp), b_ref)
+         y_ref = y_ref - real(coeff(j), wp)*real(v(:, j), wp)
+      end do
+
+      do k = 1, size(threads)
+         dots(k) = blocked_dot(b, b, threads(k))
+         call project_basis(n, m, v, b, h(:, k), threads(k))
+         y(:, k) = b
+         call update_basis(n, m, v, coeff, -1.0_sp, y(:, k), threads(k))
+         call check(error, abs(real(dots(k), wp) - dot_ref) <= tol*dot_ref, "FP32 blocked dot product")
+         if (allocated(error)) return
+         call check(error, norm2(real(h(:, k), wp) - h_ref) <= tol*norm2(h_ref), "FP32 basis projection")
+         if (allocated(error)) return
+         call check(error, norm2(real(y(:, k), wp) - y_ref) <= tol*norm2(y_ref), "FP32 basis update")
+         if (allocated(error)) return
+      end do
+      call check(error, dots(1) == dots(2) .and. all(h(:, 1) == h(:, 2)) .and. all(y(:, 1) == y(:, 2)), &
+         & "FP32 block kernels changed with thread count")
+      if (allocated(error)) return
+      ! Individual squares overflow in FP32. Test both a small vector and
+      ! two nonzero entries in separate blocks, including the final row.
+      b = 0.0_sp
+      b(1) = 3.0e20_sp
+      b(n) = 4.0e20_sp
+      call ieee_get_flag(ieee_overflow, previous)
+      call ieee_set_flag(ieee_overflow, .false.)
+      small = blocked_norm([b(1), b(n)], 1)
+      large = blocked_norm(b, 4)
+      b(1:2) = huge(1.0_sp)
+      too_large = blocked_norm(b, 4)
+      call ieee_get_flag(ieee_overflow, raised)
+      call ieee_set_flag(ieee_overflow, previous)
+      call check(error, .not. raised .and. small == large .and. abs(large/5.0e20_sp - 1.0_sp) < 1.0e-6_sp .and. &
+         & .not. ieee_is_finite(too_large), "FP32 Krylov norm overflowed or lost the final block")
+   end subroutine test_jfnk_single_kernels
+
    !> Flexible right preconditioning: an exact inverse takes one Krylov step; an action
    !> that changes every step still solves exactly, also with directions 1e16 apart in
    !> scale, also restarted every two steps with either orthogonalization, and meets a
@@ -3641,23 +3909,29 @@ contains
       call ctx%delete()
    end subroutine test_jfnk_flexible_not_ready
 
-   !> A flexible preconditioner cannot precondition the transpose system
+   !> A flexible right preconditioner accelerates the transpose system through FGMRES
    subroutine test_adjoint_flexible(error)
       type(error_type), allocatable, intent(out) :: error
       type(mctc_error), allocatable :: merr
       type(linear_evaluator_type) :: evaluator
       type(flexible_preconditioner_type), target :: precond
       type(moist_context_type), target :: ctx
-      real(wp) :: rhs(2, 1)
+      real(wp) :: rhs(2, 1), res(2)
       real(wp), allocatable :: solution(:, :)
 
       call new_context(ctx, nthreads=0, verbosity=0)
       rhs(:, 1) = [1.0_wp, -2.0_wp]
       precond%mode = 1
       call solve_adjoint(ctx, evaluator, rhs, solution, merr, preconditioner=precond)
-      call check(error, allocated(merr) .and. .not. allocated(solution), "a flexible adjoint preconditioner was used")
-      if (allocated(error)) return
-      call check(error, index(merr%message, "flexible") > 0, merr%message)
+      call check(error, .not. allocated(merr) .and. allocated(solution), &
+         & "flexible adjoint solve returned an error")
+      if (allocated(error)) then
+         call ctx%delete()
+         return
+      end if
+      res = matmul(transpose(evaluator%matrix), solution(:, 1)) - rhs(:, 1)
+      call check(error, precond%napplied > 0 .and. maxval(abs(res)) < 1.0e-10_wp, &
+         & "flexible adjoint solve did not converge with the flexible preconditioner")
       call ctx%delete()
    end subroutine test_adjoint_flexible
 

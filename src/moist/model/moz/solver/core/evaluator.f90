@@ -10,14 +10,27 @@ module moist_model_moz_solver_core_evaluator
 
    public :: moist_model_moz_solver_evaluator_type
 
+   !> Optional single-precision cycle on a frozen linearization. The evaluator
+   !> lends this object for one nonlinear solve, including all closure stages.
+   type, abstract, public :: single_cycle_type
+      !> Stay on the ordinary solver after a rejected direction or failed cycle.
+      logical :: failed = .false.
+   contains
+      procedure(single_solve_interface), deferred :: solve
+      procedure :: reject => reject_cycle
+   end type single_cycle_type
+
    !> Residual and optional Jacobian-vector operations supplied by the model
    type, abstract :: moist_model_moz_solver_evaluator_type
+      class(single_cycle_type), pointer :: single => null()
    contains
       !> MOZ residual R(gamma) = gamma - gamma_map(gamma)
       procedure(moz_evaluator_residual_iface), deferred :: residual
       !> Whether `linearize`/`jvp` provide exact Jacobian-vector products
       !> (default: no; a Newton-Krylov step with `use_exact_jvp` then fails)
       procedure :: has_jvp => moz_evaluator_has_jvp_default
+      !> Select the accuracy of this linearization from the current input residual.
+      procedure :: prepare_step => moz_evaluator_prepare_step_default
       !> Prepare linearization data at gamma for later `jvp` calls (default: not supported)
       procedure :: linearize => moz_evaluator_linearize_default
       !> Exact product J v at the last `linearize` point (default: not supported)
@@ -35,6 +48,20 @@ module moist_model_moz_solver_core_evaluator
 
    !> Abstract interface of the deferred residual binding
    abstract interface
+      !> Return a right-preconditioned correction, model slope and product count.
+      !> A failed cycle leaves the original state and right-hand side intact.
+      subroutine single_solve_interface(self, rhs, delta, m, eta, cgs2, iterations, slope, ok)
+         import :: single_cycle_type, wp
+         implicit none(type, external)
+         class(single_cycle_type), intent(inout) :: self
+         real(wp), intent(in) :: rhs(:), eta
+         real(wp), intent(out) :: delta(:), slope
+         integer, intent(in) :: m
+         logical, intent(in) :: cgs2
+         integer, intent(out) :: iterations
+         logical, intent(out) :: ok
+      end subroutine single_solve_interface
+
       !> Evaluate the MOZ residual at the current iterate
       !>
       !> @param[in]  self      Evaluator (read-only operator; carries the problem)
@@ -59,6 +86,19 @@ module moist_model_moz_solver_core_evaluator
    end interface
 
 contains
+
+   !> Disable subsequent single cycles until the end of this solve.
+   subroutine reject_cycle(self)
+      class(single_cycle_type), intent(inout) :: self
+      self%failed = .true.
+   end subroutine reject_cycle
+
+   !> Most evaluators have a single accuracy for all Newton steps.
+   subroutine moz_evaluator_prepare_step_default(self, rmse)
+      class(moist_model_moz_solver_evaluator_type), intent(in) :: self
+      real(wp), intent(in) :: rmse
+      associate (s => self, r => rmse); end associate
+   end subroutine moz_evaluator_prepare_step_default
 
    !> Default: no exact Jacobian-vector products; result always false
    !>

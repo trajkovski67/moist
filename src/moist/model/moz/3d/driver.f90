@@ -8,7 +8,8 @@
 !>   - Starting field meeting the tolerance is the solution, without iterations
 !>   - Failed warm attempt retries cold once
 !> - Optional checkpoint store receives intermediate and final fields
-!> - Exact Jacobian products J v = v - T'(c' v), T affine
+!> - Analytic J v = v - T'(c' v), T affine. Early molecular Krylov products
+!>   may use relaxed transforms. Residuals and adjoints use the grid tolerance.
 !> - Optional Cartesian auxiliary-space preconditioner from `new_uv3d_preconditioner`, owned
 !>   by the caller and passed to each `solve`, which lends it to the solver and refreshes it
 !>   with c' at every linearization of that solve; required when cartesian-aux is selected
@@ -26,19 +27,22 @@ module moist_model_moz_3d_driver
    use moist_context, only: moist_context_type
    use moist_utils_timer, only: cat_preconditioner
    use moist_math_grid_3d_base, only: moist_math_grid_3d_type
+   use moist_math_grid_layout, only: moist_math_grid_layout_type
    use moist_math_grid_3d_adjoint, only: volume_adjoint_type
    use moist_math_grid_3d_integration, only: integration_block_size, integration_parallel_threshold
    use moist_math_grid_3d_kernel_integration, only: merge_compensated_sums
-   use moist_model_moz_closure, only: moist_model_moz_closure_type
+   use moist_model_moz_closure, only: moist_model_moz_closure_type, moist_model_moz_closure_hnc_type, &
+      & moist_model_moz_closure_kh_type, moist_model_moz_closure_pse_type
    use moist_model_moz_closure_ramp, only: moist_model_moz_closure_ramp_type, new_closure_ramp
    use moist_model_moz_solver, only: moist_model_moz_solver_type, moist_model_moz_solver_evaluator_type, &
       & moist_model_moz_solver_iteration_type, moist_model_moz_solver_printer_type, &
       & moist_model_moz_solver_statistics_type, new_solver, run_iterations, solve_adjoint
-   use moist_model_moz_fields, only: state_feasible, scale_flat, subtract_flat, residual_difference, unflatten
+   use moist_model_moz_fields, only: state_feasible, scale_flat, subtract_flat, residual_difference, unflatten, copy_field
    use moist_model_moz_response_kernel, only: uv_response_rhs, uv_response_sr, uv_response_lr, uv_response_measure
    use moist_model_moz_thermodynamics_kernel, only: scale_energy_derivative
    use moist_model_moz_3d_susceptibility, only: uv3d_susceptibility_type
    use moist_model_moz_3d_equation, only: uv3d_equation_type
+   use moist_model_moz_3d_single, only: uv3d_single_cycle_type
    use moist_model_moz_3d_parameters, only: model_moz_3d_parameters_type, cold_guess_modes
    use moist_model_moz_3d_preconditioner, only: uv3d_aux_preconditioner_type, uv3d_aux_statistics_type, &
       & uv3d_aux_solvent_source_type
@@ -48,6 +52,16 @@ module moist_model_moz_3d_driver
    private
 
    public :: uv3d_problem_type, uv3d_evaluator_type, new_uv3d_problem, new_uv3d_preconditioner
+   public :: auxiliary_size
+
+   !> Counts for the last nonlinear solve (including retries) and latest response.
+   type, public :: uv3d_work_type
+      integer :: maps = 0, cache_hits = 0
+      integer :: full_jvp = 0, relaxed_jvp = 0
+      integer :: single_jvp = 0, precision_retries = 0
+      integer :: adjoint_products = 0, adjoint_krylov = 0
+      integer :: adjoint_single_jvp = 0, adjoint_precision_retries = 0
+   end type uv3d_work_type
 
    !> Fixed 3D UV data, operators and the iterate of one solve
    !>
@@ -74,12 +88,26 @@ module moist_model_moz_3d_driver
       real(wp), allocatable :: tr(:, :), cr(:, :)
       !> Closure derivative c'(t_s) of the last linearization and scratch, (ngrid, nv)
       real(wp), allocatable :: dcdt(:, :), c_work(:, :), dc(:, :), dt(:, :)
+      !> Two recent exact evaluations (gamma, residual, c_s). A miss recomputes all three.
+      real(wp), allocatable, private :: cached_gamma(:, :, :), cached_res(:, :, :), cached_cr(:, :, :)
+      !> Work performed, distinct from solver callback counts
+      type(uv3d_work_type) :: work
+      !> Latched off at full accuracy within one nonlinear attempt
+      logical, private :: allow_relaxed = .false.
+      !> The transform and preconditioner check their FP32 support at solve time.
+      logical, private :: single_inner = .false.
+      !> Built-in closure for each residual at the current potential, zero for an empty slot
+      integer, private :: cached_closure(2) = 0
+      !> Next cache slot (1 or 2) to overwrite on miss
+      integer, private :: next_cache_slot = 1
       !> Selected preconditioner; cartesian-aux needs one passed to `solve`
       character(len=16), private :: precond = "none"
       !> Whether dcdt holds a linearization
       logical :: linearized = .false.
       !> Whether tr can seed the next solve on the same grid
       logical, private :: has_guess = .false.
+      !> A shifted warm guess is usable for iteration but cannot be differentiated.
+      logical, private :: solution_current = .false.
       !> Cold path used for first solves and failed or infeasible retained guesses
       character(len=8), private :: cold_guess = "cs0"
    contains
@@ -107,9 +135,12 @@ module moist_model_moz_3d_driver
       type(uv3d_problem_type), pointer :: problem => null()
       !> Preconditioner lent to the solve, refreshed at each linearization; null without one
       type(uv3d_aux_preconditioner_type), pointer :: aux => null()
+      !> Only a nonlinear solve may opt into early relaxed transforms
+      real(wp) :: full_jvp_rms = 0.0_wp
    contains
       procedure :: residual => evaluator_residual
       procedure :: has_jvp => evaluator_has_jvp
+      procedure :: prepare_step => evaluator_prepare_step
       procedure :: linearize => evaluator_linearize
       procedure :: jvp => evaluator_jvp
       procedure :: has_adjoint => evaluator_has_adjoint
@@ -193,9 +224,14 @@ contains
          & self%ctx)
       if (allocated(error)) return
       call self%ramp%finish(self%closure)
+      self%cached_closure = 0
       call new_solver(self%solver, ctx, error, params%solver)
       if (allocated(error)) return
       self%equation%nthreads = ctx%get_num_threads()
+      self%equation%jvp_tol = params%jvp_tol
+      self%single_inner = to_lower(params%inner_precision) == "fp32" .and. &
+         & any(to_lower(trim(adjustl(params%closure))) == [character(len=4) :: "kh", "pse2", "pse3", "hnc"]) .and. &
+         & min(params%solver%jfnk%eta0, params%solver%jfnk%eta_min) >= 1.0e-3_wp
       call self%equation%setup(grid, response, uk_lr, beta, error)
       if (allocated(error)) return
       self%u_sr = u_sr
@@ -205,6 +241,32 @@ contains
       allocate (self%tr, self%dcdt, self%c_work, self%dc, self%dt, mold=u_sr)
       allocate (self%cr(size(u_sr, 1), size(u_sr, 2)), source=0.0_wp)
    end subroutine new_uv3d_problem
+
+   !> The KH starting field and preconditioner share a bounded auxiliary grid.
+   !> Use the longest Fourier period, independent of hardware and thread count.
+   !> Stiffer closures use a single level unless explicitly overridden.
+   integer function auxiliary_size(params, grid) result(n)
+      type(model_moz_3d_parameters_type), intent(in) :: params
+      class(moist_math_grid_3d_type), intent(in) :: grid
+      integer, parameter :: sizes(*) = [64, 72, 80, 96]
+      real(wp), parameter :: max_spacing = 1.15_wp, two_pi = 8.0_wp*atan(1.0_wp)
+      type(moist_math_grid_layout_type) :: layout
+      real(wp) :: period
+      integer :: i
+
+      n = params%precond_aux_n
+      if (n /= 0) return
+      n = sizes(1)
+      if (params%precond_coarse_n /= 0 .or. to_lower(adjustl(params%closure)) /= "kh") return
+      if (grid%kind_name() /= "molecular") return
+      call grid%get_layout(layout)
+      if (.not. allocated(layout%kspacing)) return
+      period = two_pi/minval(layout%kspacing)
+      do i = 1, size(sizes)
+         n = sizes(i)
+         if (period <= max_spacing*n) exit
+      end do
+   end function auxiliary_size
 
    !> Build the cartesian-aux preconditioner of problems on an updated grid
    !>
@@ -236,6 +298,7 @@ contains
       !> Error handling
       type(error_type), allocatable, intent(out) :: error
       type(uv3d_aux_solvent_source_type) :: source
+      integer :: n, coarse
 
       if (to_lower(trim(adjustl(params%precond))) /= "cartesian-aux") then
          call fatal_error(error, "3D UV: the settings do not select cartesian-aux")
@@ -245,8 +308,13 @@ contains
       call ctx%timer%start("Preconditioner", category=cat_preconditioner)
       source%solvent => solvent
       source%mode = params%susceptibility
-      call precond%setup(grid, source, beta, params%precond_aux_n, params%precond_coarse_n, &
-         & params%precond_inner_max_iter, params%precond_inner_rtol, ctx%get_num_threads(), error, ctx=ctx)
+      n = auxiliary_size(params, grid)
+      coarse = params%precond_coarse_n
+      if (coarse == 0) coarse = merge(n/2, n, to_lower(adjustl(params%closure)) == "kh")
+      call precond%setup(grid, source, beta, n, coarse, &
+         & params%precond_inner_max_iter, params%precond_inner_rtol, ctx%get_num_threads(), error, ctx=ctx, &
+         & precision=merge(params%aux_precision, "double", to_lower(params%inner_precision) == "fp32"), &
+         & verify=params%aux_verify)
       call ctx%timer%stop("Preconditioner")
    end subroutine new_uv3d_preconditioner
 
@@ -282,9 +350,11 @@ contains
       call self%equation%update_potential(uk_lr, error)
       if (allocated(error)) return
       if (self%has_guess) self%tr = self%tr + self%beta*(self%ur_lr - ur_lr)
+      self%solution_current = .false.
       self%u_sr(:, :) = u_sr
       self%ur_lr(:, :) = ur_lr
       self%linearized = .false.
+      self%cached_closure = 0
    end subroutine problem_update_potential
 
    !> Solve the 3D UV equations at full coupling
@@ -319,10 +389,11 @@ contains
    !> @param[in]    guess      initial short-range t_s(r), (ngrid, nv); takes precedence over reuse
    !> @param[inout] checkpoint store of the saved states, with its header set
    !> @param[in]    matched    points the guess holds values for, (ngrid); default all
-   !> @param[inout] precond    preconditioner of this problem (`new_uv3d_preconditioner`), lent to the
-   !>                          solver for this solve; needed when cartesian-aux is selected
+   !> @param[inout] precond        preconditioner of this problem (`new_uv3d_preconditioner`), lent to the
+   !>                              solver for this solve; needed when cartesian-aux is selected
+   !> @param[in]    guess_closure  optional ramp rung closure that produced `guess` (e.g. PSE3 for HNC)
    subroutine problem_solve(self, tolerance, maxiter, converged, rmse, niter, error, reuse_initial_guess, guess, &
-      & checkpoint, matched, precond)
+      & checkpoint, matched, precond, guess_closure)
       !> Problem
       class(uv3d_problem_type), intent(inout), target :: self
       !> Tolerance
@@ -347,7 +418,10 @@ contains
       logical, intent(in), optional :: matched(:)
       !> Preconditioner lent for this solve
       type(uv3d_aux_preconditioner_type), intent(inout), optional, target :: precond
+      !> Optional ramp rung closure that produced `guess`
+      character(len=*), intent(in), optional :: guess_closure
       type(uv3d_iteration_type) :: context
+      type(uv3d_single_cycle_type), target :: single
       type(moist_model_moz_solver_printer_type), target :: printer
       type(moist_model_moz_solver_statistics_type) :: work0
       type(uv3d_aux_statistics_type) :: aux0
@@ -358,6 +432,7 @@ contains
       !> Whether the preconditioner is lent to the solver for this solve
       logical :: lent
 
+      self%solution_current = .false.
       converged = .false.
       rmse = huge(1.0_wp)
       niter = 0
@@ -369,6 +444,8 @@ contains
          return
       end if
       context%evaluator%problem => self
+      self%work = uv3d_work_type()
+      context%evaluator%full_jvp_rms = max(5.0e-4_wp, 1.0e4_wp*tolerance)
       context%tolerance = tolerance
       allocate (context%gamma_new, context%residual, mold=self%tr)
       interval = 0
@@ -397,14 +474,27 @@ contains
             call precond%attach()
             call self%solver%set_preconditioner(precond)
             context%evaluator%aux => precond
+            if (self%single_inner .and. precond%can_apply_sp() .and. self%equation%supports_jvp_sp()) then
+               single%equation => self%equation
+               single%aux => precond
+               single%derivative => self%dcdt
+               single%allow_relaxed => self%allow_relaxed
+               context%evaluator%single => single
+            end if
             aux0 = precond%statistics()
          end if
       end if
 
       self%linearized = .false.
+      self%cached_closure = 0
       warm = .false.
       if (present(guess)) then
+         if (present(guess_closure)) call self%ramp%start_at(self%closure, guess_closure)
          call seed_guess(self, context, guess, warm, matched)
+         if (.not. warm) then
+            call self%ramp%finish(self%closure)
+            self%cached_closure = 0
+         end if
       else if (present(reuse_initial_guess)) then
          if (reuse_initial_guess .and. self%has_guess) then
             call context%evaluator%residual(self%tr, context%residual, warm, guess_error)
@@ -413,11 +503,28 @@ contains
          end if
       end if
       if (warm) call accept_guess(context, tolerance, rmse, converged)
+      ! A large potential change can amplify a retained field exponentially in HNC.
+      ! Above unit RMS in the dimensionless equation, restart the enabled ramp.
+      ! Keep explicitly supplied fields and direct (unramped) continuation intact.
+      if (warm .and. .not. present(guess) .and. .not. converged .and. rmse > 1.0_wp) then
+         if (size(self%ramp%names) > 1 .and. self%ramp%name() == "HNC") then
+            warm = .false.
+            call self%ctx%message("Large HNC residual on reuse. Restarting the closure ramp", 3)
+         end if
+      end if
       self%has_guess = .false.
       do attempt = 1, 2
          if (converged) exit
+         ! A cold retry after a failed warm solve uses full-accuracy products.
+         self%allow_relaxed = attempt == 1 .and. self%equation%jvp_tol > 0.0_wp
+         if (attempt > 1) then
+            nullify (context%evaluator%single)
+            ! Preserve the warm attempt's product and precision retry counts.
+            call single%release_basis()
+         end if
          if (.not. warm) then
             call self%ramp%start(self%closure)
+            self%cached_closure = 0
             call cold_start(self, error)
             if (allocated(error)) exit
          end if
@@ -458,12 +565,26 @@ contains
          call save_state(self, context%store, rmse, niter, converged)
       end if
       call self%ramp%finish(self%closure)
+      self%cached_closure = 0
 
+      self%allow_relaxed = .false.
+      self%work%single_jvp = single%full + single%relaxed
+      self%work%precision_retries = merge(1, 0, single%failed)
+      self%work%full_jvp = self%work%full_jvp + single%full
+      self%work%relaxed_jvp = self%work%relaxed_jvp + single%relaxed
       call self%solver%set_iteration_printer()
       if (associated(context%printer)) then
          call printer%separator()
          call printer%blank()
          call self%solver%print_statistics(printer, since=work0)
+         call printer%stat_line("Residual maps", self%work%maps)
+         call printer%stat_line("Residual cache hits", self%work%cache_hits)
+         call printer%stat_line("Full analytic products", self%work%full_jvp)
+         call printer%stat_line("Relaxed analytic products", self%work%relaxed_jvp)
+         if (self%work%single_jvp > 0 .or. single%failed) then
+            call printer%stat_line("Single precision products", self%work%single_jvp)
+            call printer%stat_line("Double precision retries", self%work%precision_retries)
+         end if
          if (lent) call print_aux_statistics(printer, precond, aux0)
       end if
       if (lent) then
@@ -472,6 +593,7 @@ contains
       end if
       converged = converged .and. .not. allocated(error)
       self%has_guess = converged
+      self%solution_current = converged
    end subroutine problem_solve
 
    !> Work of the auxiliary-space preconditioner since a snapshot
@@ -619,6 +741,24 @@ contains
       end do
    end subroutine problem_direct_moment
 
+   !> Identify the actual closure even when the caller changes it outside a solve.
+   !> KH is PSE1, PSE2-4 use their order, and HNC follows them in closure_order.
+   !> Custom closures can carry additional state and cannot share cached evaluations.
+   pure integer function builtin_closure_key(closure) result(key)
+      !> Closure bound to the problem
+      class(moist_model_moz_closure_type), intent(in) :: closure
+
+      key = 0
+      select type (closure)
+      type is (moist_model_moz_closure_kh_type)
+         key = 1
+      type is (moist_model_moz_closure_pse_type)
+         if (closure%order >= 2 .and. closure%order <= 4) key = closure%order
+      type is (moist_model_moz_closure_hnc_type)
+         key = 5
+      end select
+   end function builtin_closure_key
+
    !> Pull the energy response back to the potential tables on the fixed grid and solvent
    !>
    !> - Uses the accumulated energy and moment seeds, one solve J^T lambda = dE/dt_s
@@ -626,7 +766,7 @@ contains
    !> - Quadrature weights bohr^3, rho bohr^-3, beta Hartree^-1
    !> - w_k = Re(sum(conjg(w_k)*du_lr(k))); its -beta factor is in the equation
    !> - tolerance relative to the initial RHS RMS; convergence checks the true residual
-   !> - Field-shaped lambda on entry is a warm start, else zero
+   !> - Reuse a field-shaped lambda when its scale permits a safe residual norm
    !> - Optional grid accumulator also receives explicit quadrature and implicit transform sensitivities
    !>   - R = t - T(C) gives -lambda^T R_R = +lambda^T T_R
    !>
@@ -636,11 +776,13 @@ contains
    !> @param[out]   w_sr                adjoint of u_sr, (ngrid, nv)
    !> @param[out]   w_lr                adjoint of u_lr(r), (ngrid, nv)
    !> @param[out]   w_k                 adjoint of u_lr(k), (npts_k, nv)
-   !> @param[inout] lambda              transposed solution, (ngrid, nv); a field-shaped value on entry is the start
+   !> @param[inout] lambda              transposed solution, (ngrid, nv); optional warm start on entry
    !> @param[out]   error               infeasible iterate, bad input, closure failure or unconverged transposed solve
    !> @param[in]    free_energy_weight  optional free-energy sensitivity dE/dGraw; default one
    !> @param[inout] grid_adjoint        optional grid-geometry accumulator, ngrid entries
-   subroutine problem_response(self, shift, tolerance, w_sr, w_lr, w_k, lambda, error, free_energy_weight, grid_adjoint)
+   !> @param[inout] precond             optional auxiliary-space preconditioner lent for the transpose solve
+   subroutine problem_response(self, shift, tolerance, w_sr, w_lr, w_k, lambda, error, free_energy_weight, grid_adjoint, &
+      & precond)
       !> Problem
       class(uv3d_problem_type), intent(inout), target :: self
       !> Moment sensitivity beta*dE/dD, and relative transpose tolerance
@@ -657,12 +799,22 @@ contains
       real(wp), optional, intent(in) :: free_energy_weight
       !> Grid-geometry adjoint accumulator
       type(volume_adjoint_type), optional, intent(inout) :: grid_adjoint
+      !> Optional auxiliary-space preconditioner lent for the transpose solve
+      type(uv3d_aux_preconditioner_type), optional, intent(inout), target :: precond
       type(uv3d_evaluator_type), target :: evaluator
+      type(uv3d_single_cycle_type), allocatable, target :: transpose_cycle
+      type(uv3d_aux_statistics_type) :: aux0
+      type(moist_model_moz_solver_printer_type) :: printer
+      real(wp), parameter :: max_unscaled = sqrt(sqrt(huge(1.0_wp)))
       real(wp), allocatable :: weight(:), dphi_dh(:, :), dphi_dc(:, :), rhs(:, :), solution(:, :)
-      real(wp) :: tol, energy_seed, a
+      real(wp) :: tol, energy_seed, a, rhs_scale, d, h, t, g
       integer :: i, col, nt
-      logical :: feasible, warm
+      logical :: feasible, warm, use_precond, builtin, analytic_start
 
+      self%work%adjoint_products = 0
+      self%work%adjoint_krylov = 0
+      self%work%adjoint_single_jvp = 0
+      self%work%adjoint_precision_retries = 0
       if (.not. (ieee_is_finite(shift) .and. ieee_is_finite(tolerance)) .or. tolerance <= 0.0_wp) then
          call fatal_error(error, "3D UV response needs a finite shift and a positive tolerance")
          return
@@ -675,6 +827,10 @@ contains
       end if
       if (.not. allocated(self%tr) .or. .not. allocated(self%closure)) then
          call fatal_error(error, "3D UV response needs a constructed problem")
+         return
+      end if
+      if (.not. self%solution_current) then
+         call fatal_error(error, "3D UV response requires a converged solve for the current potential")
          return
       end if
       if (present(grid_adjoint)) then
@@ -691,7 +847,13 @@ contains
          call fatal_error(error, "3D UV response needs a feasible iterate")
          return
       end if
-      allocate (dphi_dh, dphi_dc, w_sr, rhs, mold=self%tr)
+      ! Only the exact built-in types obey the local free-energy identity.
+      ! Custom closures (including subclasses) retain their derivative hooks.
+      builtin = builtin_closure_key(self%closure) /= 0
+      call self%equation%integration_weights(weight, error)
+      if (allocated(error)) return
+      weight = weight/self%beta
+      allocate (w_sr, rhs, mold=self%tr)
       ! Phase-local names expose the physical fields without extra whole-field storage
       associate (h_phys => self%dc, c_phys => self%dt)
          !$omp parallel do collapse(2) schedule(static) num_threads(nt)
@@ -715,48 +877,143 @@ contains
                !$omp end parallel do
             end associate
          end if
-         call self%closure%free_energy_derivative_fields(h_phys, c_phys, dphi_dh, dphi_dc, error)
-         if (allocated(error)) return
+         if (builtin) then
+            ! At a locally closed field (1+d)*Phi_h + d*Phi_c = (d*t-c)/2.
+            ! Split raw and moment terms before the single transpose solve.
+            ! w_sr holds the explicit part until mu is available below.
+            allocate (w_lr, mold=self%tr)
+            !$omp parallel do collapse(2) schedule(static) num_threads(nt) private(a,d,h,t,g)
+            do col = 1, size(rhs, 2)
+               do i = 1, size(rhs, 1)
+                  a = self%rho(col)*weight(i)
+                  d = self%dcdt(i, col)
+                  h = h_phys(i, col)
+                  t = self%tr(i, col) + self%beta*self%ur_lr(i, col)
+                  ! On the exponential branch d = h. Preserve g = 0 in a saturated core.
+                  g = 1.0_wp + merge(d, h, d < 0.0_wp)
+                  rhs(i, col) = a*(0.5_wp*energy_seed*(d*t - c_phys(i, col)) + shift*d)
+                  w_sr(i, col) = self%beta*a*(energy_seed*g - (1.0_wp + d)*(0.5_wp*energy_seed*t + shift))
+                  w_lr(i, col) = self%beta*a*(energy_seed*(1.0_wp + 0.5_wp*h) - shift)
+               end do
+            end do
+            !$omp end parallel do
+         else
+            allocate (dphi_dh, dphi_dc, mold=self%tr)
+            call self%closure%free_energy_derivative_fields(h_phys, c_phys, dphi_dh, dphi_dc, error)
+            if (allocated(error)) return
+            call self%closure%potential_derivative(self%u_sr, self%tr, self%beta, 1.0_wp, w_sr, error)
+            if (allocated(error)) return
+            !$omp parallel do collapse(2) schedule(static) num_threads(nt) private(a)
+            do col = 1, size(rhs, 2)
+               do i = 1, size(rhs, 1)
+                  dphi_dh(i, col) = scale_energy_derivative(energy_seed, dphi_dh(i, col))
+                  dphi_dc(i, col) = scale_energy_derivative(energy_seed, dphi_dc(i, col)) + shift
+                  a = self%rho(col)*weight(i)
+                  rhs(i, col) = uv_response_rhs(a, dphi_dh(i, col), dphi_dc(i, col), self%dcdt(i, col))
+               end do
+            end do
+            !$omp end parallel do
+         end if
       end associate
-      associate (dcdu => w_sr)
-         call self%closure%potential_derivative(self%u_sr, self%tr, self%beta, 1.0_wp, dcdu, error)
-         if (allocated(error)) return
-      end associate
-      call self%equation%integration_weights(weight, error)
-      if (allocated(error)) return
-      weight = weight/self%beta
-      ! Seed the integrand derivatives, then add the thermodynamic moment sensitivity
-      !$omp parallel do collapse(2) schedule(static) num_threads(nt) private(a)
-      do col = 1, size(rhs, 2)
-         do i = 1, size(rhs, 1)
-            if (energy_seed /= 1.0_wp) then
-               dphi_dh(i, col) = scale_energy_derivative(energy_seed, dphi_dh(i, col))
-               dphi_dc(i, col) = scale_energy_derivative(energy_seed, dphi_dc(i, col))
-            end if
-            dphi_dc(i, col) = dphi_dc(i, col) + shift
-            a = self%rho(col)*weight(i)
-            rhs(i, col) = uv_response_rhs(a, dphi_dh(i, col), dphi_dc(i, col), self%dcdt(i, col))
-         end do
-      end do
-      !$omp end parallel do
+
+      ! Avoid underflow or overflow in the squared Krylov norms of extreme seeds.
+      ! Scale only the linear system. Explicit terms and geometry weights retain their units.
+      rhs_scale = maxval(abs(rhs))
+      analytic_start = builtin .and. .not. allocated(lambda) .and. energy_seed == 1.0_wp .and. &
+         & shift == 0.0_wp .and. rhs_scale > 0.0_wp
+      if (rhs_scale > 0.0_wp .and. (rhs_scale < sqrt(sqrt(tiny(1.0_wp))) .or. rhs_scale > max_unscaled)) then
+         rhs = rhs/rhs_scale
+      else
+         rhs_scale = 1.0_wp
+      end if
 
       tol = max(tolerance*sqrt(sum(rhs**2)/real(size(rhs), wp)), tiny(1.0_wp))
       warm = .false.
       if (allocated(lambda)) warm = all(shape(lambda) == shape(rhs))
       ! A zero objective has an exact zero solution; discard a nonzero warm start
-      warm = warm .and. any(rhs /= 0.0_wp)
-      if (warm) then
-         call solve_adjoint(self%ctx, evaluator, rhs, solution, error, tolerance=tol, guess=lambda, &
-            & workspace_owner=self%solver)
-      else
-         call solve_adjoint(self%ctx, evaluator, rhs, solution, error, tolerance=tol, workspace_owner=self%solver)
+      warm = warm .and. rhs_scale == 1.0_wp .and. any(rhs /= 0.0_wp)
+      ! A previous objective can leave a multiplier too large to square its residual.
+      if (warm) warm = all(abs(lambda) <= max_unscaled)
+      use_precond = .false.
+      if (present(precond)) then
+         if (precond%built()) then
+            call precond%check(size(self%tr, 1), size(self%tr, 2), error)
+            if (allocated(error)) return
+            call precond%attach()
+            aux0 = precond%statistics()
+            call precond%refresh(self%dcdt)
+            call precond%set_transpose(.true.)
+            if (self%single_inner .and. precond%can_apply_sp() .and. self%equation%supports_jvp_sp()) then
+               allocate (transpose_cycle)
+               transpose_cycle%equation => self%equation
+               transpose_cycle%aux => precond
+               transpose_cycle%derivative => self%dcdt
+               transpose_cycle%transposed = .true.
+            end if
+            use_precond = .true.
+         end if
       end if
-      if (allocated(error)) return
+      ! The off-shell extension G + c^T A F/2 gives lambda_a = -A c/2.
+      ! With no real tail this is often exact. A reciprocal tail or lack of
+      ! weighted symmetry still requires solving for the remaining residual.
+      ! solve_adjoint verifies the original J^T lambda - rhs in either case.
+      if (analytic_start) analytic_start = all(self%ur_lr == 0.0_wp)
+      if (analytic_start) then
+         allocate (lambda, mold=rhs)
+         do col = 1, size(rhs, 2)
+            lambda(:, col) = -0.5_wp*self%rho(col)*weight*self%c_work(:, col)/rhs_scale
+         end do
+         warm = .true.
+      end if
+      if (use_precond) then
+         ! Omit an unallocated actual to avoid compiler-dependent presence checks on a class dummy.
+         if (allocated(transpose_cycle)) then
+            if (warm) then
+               call solve_adjoint(self%ctx, evaluator, rhs, solution, error, tolerance=tol, preconditioner=precond, &
+                  & guess=lambda, workspace_owner=self%solver, nkrylov=self%work%adjoint_krylov, transpose_cycle=transpose_cycle)
+            else
+               call solve_adjoint(self%ctx, evaluator, rhs, solution, error, tolerance=tol, preconditioner=precond, &
+                  & workspace_owner=self%solver, nkrylov=self%work%adjoint_krylov, transpose_cycle=transpose_cycle)
+            end if
+            self%work%adjoint_single_jvp = transpose_cycle%full
+            self%work%adjoint_products = self%work%adjoint_products + transpose_cycle%full
+            self%work%adjoint_precision_retries = merge(1, 0, transpose_cycle%failed)
+            deallocate (transpose_cycle)
+         else if (warm) then
+            call solve_adjoint(self%ctx, evaluator, rhs, solution, error, tolerance=tol, preconditioner=precond, &
+               & guess=lambda, workspace_owner=self%solver, nkrylov=self%work%adjoint_krylov)
+         else
+            call solve_adjoint(self%ctx, evaluator, rhs, solution, error, tolerance=tol, preconditioner=precond, &
+               & workspace_owner=self%solver, nkrylov=self%work%adjoint_krylov)
+         end if
+         call precond%set_transpose(.false.)
+         call precond%detach()
+      else if (warm) then
+         call solve_adjoint(self%ctx, evaluator, rhs, solution, error, tolerance=tol, guess=lambda, &
+            & workspace_owner=self%solver, nkrylov=self%work%adjoint_krylov)
+      else
+         call solve_adjoint(self%ctx, evaluator, rhs, solution, error, tolerance=tol, &
+            & workspace_owner=self%solver, nkrylov=self%work%adjoint_krylov)
+      end if
+      if (self%ctx%verbosity(4)) then
+         call printer%setup(unit=self%ctx%unit)
+         call printer%stat_line("Adjoint Krylov iterations", self%work%adjoint_krylov)
+         call printer%stat_line("Transpose products", self%work%adjoint_products)
+         if (self%work%adjoint_single_jvp > 0 .or. self%work%adjoint_precision_retries > 0) then
+            call printer%stat_line("FP32 transpose products", self%work%adjoint_single_jvp)
+            call printer%stat_line("Adjoint FP64 retries", self%work%adjoint_precision_retries)
+         end if
+         if (use_precond) call print_aux_statistics(printer, precond, aux0)
+      end if
+      if (allocated(error)) then
+         if (analytic_start) deallocate (lambda)
+         return
+      end if
+      if (rhs_scale /= 1.0_wp) solution = solution*rhs_scale
       call move_alloc(solution, lambda)
       deallocate (rhs)
 
-      allocate (w_lr, mold=self%tr)
-      ! mu = T'^T lambda; consume dc_s/du_sr pointwise as its buffer becomes w_sr
+      ! mu = T'^T lambda. The same multiplier drives table and geometry derivatives.
       associate (mu => self%dc, dcdu => w_sr)
          if (present(grid_adjoint)) then
             call self%equation%adjoint(lambda, mu, error, wk=w_k, cr=self%c_work, grid_adjoint=grid_adjoint)
@@ -764,6 +1021,17 @@ contains
             call self%equation%adjoint(lambda, mu, error, wk=w_k)
          end if
          if (allocated(error)) return
+         if (builtin) then
+            !$omp parallel do collapse(2) schedule(static) num_threads(nt)
+            do col = 1, size(self%tr, 2)
+               do i = 1, size(self%tr, 1)
+                  w_sr(i, col) = w_sr(i, col) - self%beta*(1.0_wp + self%dcdt(i, col))*mu(i, col)
+               end do
+            end do
+            !$omp end parallel do
+            return
+         end if
+         allocate (w_lr, mold=self%tr)
          !$omp parallel do collapse(2) schedule(static) num_threads(nt) private(a)
          do col = 1, size(self%tr, 2)
             do i = 1, size(self%tr, 1)
@@ -797,6 +1065,7 @@ contains
       logical, intent(out) :: feasible
       !> Error handling
       type(error_type), allocatable, intent(out) :: error
+      integer :: slot, key
 
       associate (it => iter); end associate
       associate (p => self%evaluator%problem)
@@ -806,7 +1075,19 @@ contains
             call finish_solve(self, rmse, feasible, error)
             return
          end if
-         p%tr = self%gamma_new
+         call copy_field(self%gamma_new, p%tr, p%ctx%get_num_threads())
+         key = builtin_closure_key(p%closure)
+         if (key /= 0 .and. allocated(p%cached_gamma)) then
+            do slot = 1, 2
+               if (p%cached_closure(slot) == key) then
+                  if (fields_equal(p%tr, p%cached_gamma(:, :, slot), p%ctx%get_num_threads())) then
+                     call copy_field(p%cached_cr(:, :, slot), p%cr, p%ctx%get_num_threads())
+                     p%next_cache_slot = 3 - slot
+                     return
+                  end if
+               end if
+            end do
+         end if
          call p%closure%apply(p%u_sr, p%tr, p%beta, 1.0_wp, p%cr, error)
          if (allocated(error)) feasible = .false.
       end associate
@@ -840,7 +1121,7 @@ contains
          if (usable .and. .not. allocated(trial_error)) then
             fresh = sqrt(sum(self%residual**2)/real(size(self%residual), wp))
             if (fresh <= rmse) then
-               p%tr = self%gamma_new
+               call copy_field(self%gamma_new, p%tr, p%ctx%get_num_threads())
                rmse = fresh
             end if
          end if
@@ -921,6 +1202,7 @@ contains
       associate (p => self%evaluator%problem)
          call p%ramp%step(p%closure, rmse, self%tolerance, switched)
          if (.not. switched) return
+         p%cached_closure = 0
          call p%closure%apply(p%u_sr, p%tr, p%beta, 1.0_wp, p%cr, error)
          if (allocated(error)) return
          p%linearized = .false.
@@ -1041,7 +1323,7 @@ contains
       character(len=16) :: buf
 
       rmse = sqrt(sum(context%residual**2)/real(size(context%residual), wp))
-      converged = rmse < tolerance
+      converged = rmse < tolerance .and. context%evaluator%problem%ramp%at_target()
       if (.not. associated(context%printer)) return
       write (buf, "(es9.2)") rmse
       if (converged) then
@@ -1083,7 +1365,7 @@ contains
    !> @param[in]  gamma    iterate t_s(r), (ngrid, nv)
    !> @param[out] residual residual, (ngrid, nv)
    !> @param[out] feasible whether the residual is usable
-   !> @param[out] error    closure failure, 1 + h below zero, map failure or non-finite residual
+   !> @param[out] error    shape mismatch, closure failure, 1 + h below zero, map failure or non-finite residual
    subroutine evaluator_residual(self, gamma, residual, feasible, error)
       !> Evaluator
       class(uv3d_evaluator_type), intent(in) :: self
@@ -1095,6 +1377,7 @@ contains
       logical, intent(out) :: feasible
       !> Error handling
       type(error_type), allocatable, intent(out) :: error
+      integer :: slot, key
 
       feasible = .false.
       if (.not. associated(self%problem)) then
@@ -1102,20 +1385,56 @@ contains
          return
       end if
       associate (p => self%problem)
+         ! A cache hit skips the field shape check in the equation map.
+         if (any(shape(residual) /= shape(p%c_work))) then
+            call fatal_error(error, "3D UV fields must have shape (ngrid, nv)")
+            return
+         end if
+         key = builtin_closure_key(p%closure)
+         if (key /= 0 .and. allocated(p%cached_gamma)) then
+            do slot = 1, 2
+               if (p%cached_closure(slot) == key) then
+                  if (fields_equal(gamma, p%cached_gamma(:, :, slot), p%ctx%get_num_threads())) then
+                     p%work%cache_hits = p%work%cache_hits + 1
+                     call copy_field(p%cached_res(:, :, slot), residual, p%ctx%get_num_threads())
+                     call copy_field(p%cached_cr(:, :, slot), p%c_work, p%ctx%get_num_threads())
+                     p%next_cache_slot = 3 - slot
+                     feasible = .true.
+                     return
+                  end if
+               end if
+            end do
+         end if
          call p%closure%apply(p%u_sr, gamma, p%beta, 1.0_wp, p%c_work, error)
          if (allocated(error)) return
          if (.not. state_feasible(p%c_work, gamma, p%ctx%get_num_threads())) then
             call fatal_error(error, "3D UV closure gave 1 + h < 0")
             return
          end if
+         p%work%maps = p%work%maps + 1
          call p%equation%map(p%c_work, residual, error)
          if (allocated(error)) return
          call residual_difference(gamma, residual, p%ctx%get_num_threads(), feasible)
-         if (.not. feasible) call fatal_error(error, "3D UV residual is not finite")
+         if (.not. feasible) then
+            call fatal_error(error, "3D UV residual is not finite")
+            return
+         end if
+         if (key == 0) return
+         if (.not. allocated(p%cached_gamma)) then
+            allocate (p%cached_gamma(size(gamma, 1), size(gamma, 2), 2), &
+               & p%cached_res(size(residual, 1), size(residual, 2), 2), &
+               & p%cached_cr(size(p%c_work, 1), size(p%c_work, 2), 2))
+         end if
+         slot = p%next_cache_slot
+         call copy_field(gamma, p%cached_gamma(:, :, slot), p%ctx%get_num_threads())
+         call copy_field(residual, p%cached_res(:, :, slot), p%ctx%get_num_threads())
+         call copy_field(p%c_work, p%cached_cr(:, :, slot), p%ctx%get_num_threads())
+         p%cached_closure(slot) = key
+         p%next_cache_slot = 3 - slot
       end associate
    end subroutine evaluator_residual
 
-   !> Exact Jacobian-vector products are available once bound
+   !> Analytic Jacobian-vector products are available once bound
    !>
    !> @param[in] self Evaluator
    logical function evaluator_has_jvp(self) result(available)
@@ -1123,6 +1442,15 @@ contains
       class(uv3d_evaluator_type), intent(in) :: self
       available = associated(self%problem)
    end function evaluator_has_jvp
+
+   !> Decide before the first Krylov product at the current iterate. Stay at
+   !> full accuracy once the target closure has crossed the threshold.
+   subroutine evaluator_prepare_step(self, rmse)
+      class(uv3d_evaluator_type), intent(in) :: self
+      real(wp), intent(in) :: rmse
+      if (.not. associated(self%problem)) return
+      if (self%problem%ramp%at_target() .and. rmse <= self%full_jvp_rms) self%problem%allow_relaxed = .false.
+   end subroutine evaluator_prepare_step
 
    !> Cache the closure derivative c'(t_s); the map itself is affine
    !>
@@ -1178,6 +1506,7 @@ contains
       logical, intent(out) :: feasible
       !> Error handling
       type(error_type), allocatable, intent(out) :: error
+      logical :: relaxed
 
       feasible = .false.
       if (.not. associated(self%problem)) then
@@ -1196,11 +1525,19 @@ contains
             call fatal_error(error, "3D UV Jacobian vectors must have ngrid nv entries")
             return
          end if
+         if (associated(self%single)) then
+            if (self%single%failed) p%allow_relaxed = .false.
+         end if
          call scale_flat(p%dcdt, direction, p%dc, p%ctx%get_num_threads())
-         call p%equation%jvp(p%dc, p%dt, error)
+         call p%equation%jvp(p%dc, p%dt, error, inexact=p%allow_relaxed, relaxed=relaxed)
          if (allocated(error)) then
             jv = 0.0_wp
             return
+         end if
+         if (relaxed) then
+            p%work%relaxed_jvp = p%work%relaxed_jvp + 1
+         else
+            p%work%full_jvp = p%work%full_jvp + 1
          end if
          call subtract_flat(direction, p%dt, jv, p%ctx%get_num_threads(), feasible)
          if (.not. feasible) call fatal_error(error, "3D UV Jacobian product is not finite")
@@ -1253,6 +1590,7 @@ contains
             return
          end if
          call unflatten(direction, p%dt, p%ctx%get_num_threads())
+         p%work%adjoint_products = p%work%adjoint_products + 1
          call p%equation%adjoint(p%dt, p%dc, error)
          if (allocated(error)) then
             jtv = 0.0_wp
@@ -1262,5 +1600,24 @@ contains
          if (.not. feasible) call fatal_error(error, "3D UV transpose product is not finite")
       end associate
    end subroutine evaluator_adjoint
+
+   !> Bitwise equality check for two fields of identical shape
+   logical function fields_equal(a, b, nthreads) result(same)
+      real(wp), intent(in) :: a(:, :), b(:, :)
+      integer, intent(in) :: nthreads
+      integer :: i, col, nt
+
+      same = .false.
+      if (any(shape(a) /= shape(b))) return
+      nt = max(1, nthreads)
+      same = .true.
+      !$omp parallel do collapse(2) schedule(static) num_threads(nt) if(nt > 1 .and. size(a) >= 65536) reduction(.and.:same)
+      do col = 1, size(a, 2)
+         do i = 1, size(a, 1)
+            same = same .and. (a(i, col) == b(i, col))
+         end do
+      end do
+      !$omp end parallel do
+   end function fields_equal
 
 end module moist_model_moz_3d_driver

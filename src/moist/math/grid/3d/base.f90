@@ -118,11 +118,21 @@ module moist_math_grid_3d_base
    !>   backend threads the work internally), one instance shared rather than
    !>   per-thread
    type, abstract :: moist_math_grid_3d_trafo_type
+      !> Set before prepare. A zero tolerance always uses the ordinary transform.
+      real(wp) :: jvp_tol = 1.0e-3_wp
+      !> Whether this prepared backend can actually use a looser product plan
+      logical :: relaxed_jvp = .false.
    contains
       !> Forward Fourier transform (real space -> reciprocal space), all sites
       procedure(grid_trafo_fft_r2k_i), deferred :: fft_r2k
       !> Backward Fourier transform (reciprocal space -> real space), all sites
       procedure(grid_trafo_fft_k2r_i), deferred :: fft_k2r
+      !> Forward transform for inexact Krylov Jacobian products; defaults to `fft_r2k`
+      procedure :: fft_r2k_jvp => grid_trafo_fft_r2k_jvp_default
+      !> Backward transform for inexact Krylov Jacobian products; defaults to `fft_k2r`
+      procedure :: fft_k2r_jvp => grid_trafo_fft_k2r_jvp_default
+      !> Whether geometry pullbacks (`accumulate_*_geometry`) produce nonzero terms
+      procedure :: has_geometry_derivatives => grid_trafo_has_geometry_derivatives_default
       !> Transpose of fft_r2k under Re(sum(conjg(w_k)*df_k)) and sum(w_r*df_r)
       !>
       !> - Reciprocal input may be destroyed; includes quadrature and packed-spectrum weights
@@ -551,6 +561,55 @@ contains
       ! Stateless default: nothing to build; self/ntrans deliberately unused,
       ! error returns unallocated
    end subroutine grid_trafo_prepare_default
+
+   !> Default inexact forward transform for Krylov JVPs: delegates to exact `fft_r2k`
+   !>
+   !> @param[in,out] self   Transform engine
+   !> @param[in,out] f_r    Real-space field block, shape (ngrid, nv)
+   !> @param[out]    f_k    Reciprocal-space field block, shape (npts_k, nv)
+   !> @param[out]    error  Error handling
+   subroutine grid_trafo_fft_r2k_jvp_default(self, f_r, f_k, error)
+      !> Transform engine
+      class(moist_math_grid_3d_trafo_type), intent(inout) :: self
+      !> Real-space field block, shape (ngrid, nv)
+      real(wp), intent(inout), contiguous, target :: f_r(:, :)
+      !> Reciprocal-space field block, shape (npts_k, nv)
+      complex(wp), intent(out), contiguous, target :: f_k(:, :)
+      !> Error handling
+      type(error_type), allocatable, intent(out) :: error
+
+      call self%fft_r2k(f_r, f_k, error)
+   end subroutine grid_trafo_fft_r2k_jvp_default
+
+   !> Default inexact backward transform for Krylov JVPs: delegates to exact `fft_k2r`
+   !>
+   !> @param[in,out] self   Transform engine
+   !> @param[in,out] f_k    Reciprocal-space field block, shape (npts_k, nv)
+   !> @param[out]    f_r    Real-space field block, shape (ngrid, nv)
+   !> @param[out]    error  Error handling
+   subroutine grid_trafo_fft_k2r_jvp_default(self, f_k, f_r, error)
+      !> Transform engine
+      class(moist_math_grid_3d_trafo_type), intent(inout) :: self
+      !> Reciprocal-space field block, shape (npts_k, nv)
+      complex(wp), intent(inout), contiguous, target :: f_k(:, :)
+      !> Real-space field block, shape (ngrid, nv)
+      real(wp), intent(out), contiguous, target :: f_r(:, :)
+      !> Error handling
+      type(error_type), allocatable, intent(out) :: error
+
+      call self%fft_k2r(f_k, f_r, error)
+   end subroutine grid_trafo_fft_k2r_jvp_default
+
+   !> Whether transform geometry pullbacks may contribute nonzero derivatives
+   !>
+   !> @param[in] self Transform engine
+   pure logical function grid_trafo_has_geometry_derivatives_default(self) result(has)
+      !> Transform engine
+      class(moist_math_grid_3d_trafo_type), intent(in) :: self
+
+      associate (s => self); end associate
+      has = .true.
+   end function grid_trafo_has_geometry_derivatives_default
 
    !> Report an unsupported forward-transform transpose
    !>

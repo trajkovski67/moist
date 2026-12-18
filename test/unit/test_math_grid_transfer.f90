@@ -124,6 +124,7 @@ contains
          & new_unittest("deposit_constants", test_deposit_constants), &
          & new_unittest("deposit_linear", test_deposit_linear), &
          & new_unittest("deposit_adjoint", test_deposit_adjoint), &
+         & new_unittest("deposit_three", test_deposit_three), &
          & new_unittest("deposit_empty", test_deposit_empty), &
          & new_unittest("deposit_nan_weight", test_deposit_nan_weight, should_fail=.true.), &
          & new_unittest("deposit_zero_weight", test_deposit_zero_weight, should_fail=.true.), &
@@ -2217,6 +2218,51 @@ contains
       rhs = sum(w*f(:, 1)*pg(:, 1))
       call check(error, abs(lhs - rhs) <= 1.0e-12_wp*(abs(lhs) + abs(rhs)), "restriction is not the weighted adjoint")
    end subroutine test_deposit_adjoint
+
+   !> The fused three-field action must agree with separate scalar transfers
+   !> for both directions and their weighted transpose operations.
+   subroutine test_deposit_three(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(moist_error), allocatable :: err
+      type(grid_deposit_type) :: dep
+      real(wp), allocatable :: x(:, :), w(:)
+      real(wp) :: f(400, 3), g(9**3, 3), fm(400, 3), fc(9**3, 3), point(400, 1), cell(9**3, 1)
+      real(wp), parameter :: tol = 64*epsilon(1.0_wp)
+      integer :: i, j, pass
+
+      call deposit_points(x, w)
+      call dep%build(x, w, 9, 7.5_wp, err, 1)
+      call check(error, .not. allocated(err), "deposit build failed")
+      if (allocated(error)) return
+      do j = 1, 3
+         f(:, j) = [(sin(real(i*j, wp)), i=1, size(f, 1))]
+         g(:, j) = [(cos(real(i + j, wp)), i=1, size(g, 1))]
+      end do
+      do pass = 1, 2
+         if (pass == 1) then
+            call dep%restrict(f, fc, 2)
+            call dep%interpolate(g, fm, 2)
+         else
+            call dep%restrict_unweighted(f, fc, 2)
+            call dep%interpolate_weighted(g, fm, 2)
+         end if
+         do j = 1, 3
+            if (pass == 1) then
+               call dep%restrict(f(:, j:j), cell, 1)
+               call dep%interpolate(g(:, j:j), point, 1)
+            else
+               call dep%restrict_unweighted(f(:, j:j), cell, 1)
+               call dep%interpolate_weighted(g(:, j:j), point, 1)
+            end if
+            call check(error, maxval(abs(cell(:, 1) - fc(:, j))) <= tol*max(1.0_wp, maxval(abs(cell))), &
+               & "three-field restriction differs from scalar action")
+            if (allocated(error)) return
+            call check(error, maxval(abs(point(:, 1) - fm(:, j))) <= tol*max(1.0_wp, maxval(abs(point))), &
+               & "three-field interpolation differs from scalar action")
+            if (allocated(error)) return
+         end do
+      end do
+   end subroutine test_deposit_three
 
    !> Cells no point reaches have no mass and receive 0; the others the weighted mean
    subroutine test_deposit_empty(error)

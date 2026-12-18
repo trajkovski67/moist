@@ -25,10 +25,12 @@ module moist_math_grid_3d_molecular
    use moist_math_grid_3d_adjoint, only: volume_adjoint_type
    use moist_math_grid_3d_base, only: moist_math_grid_3d_type, moist_math_grid_3d_trafo_type, grid_points_layout, &
                                       integrand_3d, check_trafo_blocks, grid_kind_name_len
-   use, intrinsic :: iso_c_binding, only: c_int, c_double, c_double_complex
+   use, intrinsic :: iso_c_binding, only: c_int, c_double, c_double_complex, sp => c_float, &
+      & c_ptr, c_null_ptr, c_associated
    use finufft_mod, only: finufft_opts
    use moist_math_fft_finufft, only: finufft_default_opts, finufft_makeplan, finufft_setpts, &
-                                     finufft_execute, finufft_destroy
+      & finufft_execute, finufft_execute_adjoint, finufft_destroy, finufftf_makeplan, finufftf_setpts, &
+      & finufftf_execute, finufftf_execute_adjoint, finufftf_destroy
    implicit none(type, external)
    private
 
@@ -49,6 +51,8 @@ module moist_math_grid_3d_molecular
 
    !> Default requested FINUFFT relative tolerance
    real(wp), parameter :: default_nufft_tol = 1.0e-10_wp
+   !> Compact FINUFFT upsampling factor for inexact Krylov Jacobian-vector products
+   real(c_double), parameter :: jvp_nufft_upsampfac = 1.25_c_double
 
    !> Default weight-pruning threshold, bohr^3
    !>
@@ -231,6 +235,18 @@ module moist_math_grid_3d_molecular
       procedure :: get_layout => molecular_get_layout
    end type moist_math_grid_3d_molecular_type
 
+   !> Single-precision storage shared by the two lazily prepared Krylov plans
+   type :: molecular_jvp_workspace
+      !> Packed type-1 handles for the ordinary and relaxed tolerances
+      type(c_ptr) :: plan(2) = c_null_ptr
+      !> Radian coordinates (ngrid, 3) retained until both plans are destroyed
+      real(sp), allocatable :: xyz(:, :)
+      !> Real-space quadrature weights (ngrid), bohr**3
+      real(sp), allocatable :: weight(:)
+      !> Packed real-space and padded reciprocal buffers (ngrid or npts_k_pad, ntrans_plan)
+      complex(sp), allocatable :: cj(:, :), fk_pad(:, :)
+   end type molecular_jvp_workspace
+
    !> Fourier transform engine for a molecular grid
    !>
    !> FINUFFT NUFFT for nonuniform molecular points
@@ -241,7 +257,7 @@ module moist_math_grid_3d_molecular
    !> Uniform-box dual lattice permits type 1 forward and type 2 backward
    !> `want_type12 = .false.` selects equivalent, costlier type 3
    !>
-   !> `prepare(ntrans)` builds two plans and sorts points once
+   !> `prepare(ntrans)` builds the primary plan. Optional Krylov plans are lazy
    !> Plans retain mutable scratch; execute each transform from one thread
    !> Batched calls handle `nv` internally
    !> Worker count fixed at `prepare` from the grid's `team_size`
@@ -257,6 +273,8 @@ module moist_math_grid_3d_molecular
       class(moist_math_grid_3d_molecular_type), pointer, private :: grid => null()
       !> Number of simultaneous transforms baked into the plans (0 = unprepared)
       integer, private :: ntrans = 0
+      !> Number of complex FINUFFT transforms in the plans (ntrans or ceiling(ntrans/2) when packed)
+      integer, private :: ntrans_plan = 0
       !> Grid's `geom_generation` at the end of a successful `prepare`
       !>
       !> `check_ready` rejects stale geometry
@@ -273,10 +291,12 @@ module moist_math_grid_3d_molecular
       !>
       !> Fall back to type 3 outside portable `[-3pi, 3pi]` window
       logical, private :: is_type12 = .false.
-      !> Opaque FINUFFT plan handles, real-space to reciprocal-space (0 = none)
+      !> Whether real-space columns are paired into complex FINUFFT channels on the odd padded k-lattice
+      logical, private :: is_packed = .false.
+      !> Opaque FINUFFT plan handle, forward and adjoint (0 = none)
       integer(int64), private :: plan_r2k = 0_int64
-      !> Opaque FINUFFT plan handle, reciprocal-space to real-space (0 = none)
-      integer(int64), private :: plan_k2r = 0_int64
+      !> Lazy relaxed-tolerance FINUFFT plan for inexact Krylov JVPs (0 = none)
+      integer(int64), private :: plan_r2k_jvp = 0_int64
       !> Shifted molecular-grid coordinates, length ngrid
       !>
       !> Retained for plan lifetime
@@ -288,13 +308,23 @@ module moist_math_grid_3d_molecular
       !>
       !> Type-3 only; type 1/2 uses lattice mode indices
       real(c_double), allocatable, private :: xk(:), yk(:), zk(:)
-      !> Real-space strength/result scratch, shape (ngrid, ntrans), reused every call
+      !> Real-space strength/result scratch, shape (ngrid, ntrans_plan), reused every call
       complex(c_double_complex), allocatable, private :: cj(:, :)
+      !> Padded reciprocal scratch for 2-for-1 real packing, shape ((nkx+1)*(nky+1)*(nkz+1), ntrans_plan)
+      complex(c_double_complex), allocatable, private :: fk_pad(:, :)
       !> Reciprocal scratch allocated only for geometry pullbacks, reused by both routes
       complex(wp), allocatable, private :: geometry_work(:, :)
+      !> Optional single-precision Krylov plans and buffers
+      type(molecular_jvp_workspace), allocatable, private :: single
    contains
       procedure :: fft_r2k => molecular_trafo_fft_r2k
       procedure :: fft_k2r => molecular_trafo_fft_k2r
+      procedure :: fft_r2k_jvp => molecular_trafo_fft_r2k_jvp
+      procedure :: fft_k2r_jvp => molecular_trafo_fft_k2r_jvp
+      !> Packed single-precision transforms with fused pointwise operations
+      procedure :: supports_jvp_sp => molecular_supports_jvp_sp
+      procedure :: fft_r2k_sp => molecular_fft_r2k_sp
+      procedure :: fft_k2r_sp => molecular_fft_k2r_sp
       procedure :: fft_r2k_adj => molecular_trafo_fft_r2k_adj
       procedure :: fft_k2r_adj => molecular_trafo_fft_k2r_adj
       procedure :: accumulate_r2k_geometry => molecular_trafo_r2k_geometry
@@ -1897,7 +1927,7 @@ contains
       !> Error handling
       type(error_type), allocatable, intent(out)   :: error
 
-      integer :: ax, ay, az, j, ngrid, npts_k, ier, stat
+      integer :: ax, ay, az, j, ngrid, npts_k, npts_k_pad, ier, stat
       integer(int64) :: n_modes(3), m_npts, nk_npts, no_targets
       type(finufft_opts) :: opts
       real(c_double) :: dummy(1)
@@ -1977,31 +2007,35 @@ contains
             end do
          end do
       end if
-      allocate (self%cj(ngrid, ntrans), stat=stat)
+      self%relaxed_jvp = self%is_type12 .and. self%jvp_tol > self%nufft_tol
+      self%is_packed = self%is_type12 .and. ntrans >= 2 .and. &
+         & mod(self%grid%nkx, 2) == 0 .and. mod(self%grid%nky, 2) == 0 .and. mod(self%grid%nkz, 2) == 0
+      if (self%is_packed) then
+         self%ntrans_plan = (ntrans + 1)/2
+      else
+         self%ntrans_plan = ntrans
+      end if
+
+      allocate (self%cj(ngrid, self%ntrans_plan), stat=stat)
+      if (stat == 0 .and. self%is_packed) then
+         npts_k_pad = (self%grid%nkx + 1)*(self%grid%nky + 1)*(self%grid%nkz + 1)
+         allocate (self%fk_pad(npts_k_pad, self%ntrans_plan), stat=stat)
+      end if
       if (stat /= 0) then
          call fatal_error(error, "molecular trafo: cannot allocate transform scratch")
          call molecular_trafo_free_plans(self)
          return
       end if
 
-      call finufft_default_opts(opts)
-      opts%upsampfac = real(self%grid%nufft_upsampfac, c_double)
-      ! CMCL modes: -N/2 .. N/2-1, x fastest
-      opts%modeord = 0
-      ! Explicit worker count: FINUFFT would otherwise take omp_get_max_threads
-      opts%nthreads = int(self%grid%team_size(), c_int)
-
+      call molecular_plan_options(self, .false., opts, n_modes)
       m_npts = int(ngrid, int64)
       nk_npts = int(npts_k, int64)
       dummy = 0.0_c_double
       no_targets = 0_int64
 
       if (self%is_type12) then
-         n_modes = [int(self%grid%nkx, int64), int(self%grid%nky, int64), &
-                    int(self%grid%nkz, int64)]
-
-         ! Forward: type 1, iflag = -1  =>  F(m) = sum_j c_j exp(-i m.(dk*x_j))
-         call finufft_makeplan(1, 3, n_modes, -1, ntrans, real(self%nufft_tol, c_double), &
+         ! Single type-1 plan (iflag = -1): forward via execute, backward (type-2, iflag = +1) via execute_adjoint
+         call finufft_makeplan(1, 3, n_modes, -1, self%ntrans_plan, real(self%nufft_tol, c_double), &
                                self%plan_r2k, opts, ier)
          if (ier /= 0) then
             call fatal_error(error, "molecular trafo: FINUFFT makeplan (forward) failed")
@@ -2015,26 +2049,10 @@ contains
             call molecular_trafo_free_plans(self)
             return
          end if
-
-         ! Backward: type 2, iflag = +1  =>  c_j = sum_m F(m) exp(+i m.(dk*x_j))
-         call finufft_makeplan(2, 3, n_modes, 1, ntrans, real(self%nufft_tol, c_double), &
-                               self%plan_k2r, opts, ier)
-         if (ier /= 0) then
-            call fatal_error(error, "molecular trafo: FINUFFT makeplan (backward) failed")
-            call molecular_trafo_free_plans(self)
-            return
-         end if
-         call finufft_setpts(self%plan_k2r, m_npts, self%xj, self%yj, self%zj, &
-                             no_targets, dummy, dummy, dummy, ier)
-         if (ier /= 0) then
-            call fatal_error(error, "molecular trafo: FINUFFT setpts (backward) failed")
-            call molecular_trafo_free_plans(self)
-            return
-         end if
       else
          n_modes = 0_int64  ! unused by FINUFFT type-3 plans
 
-         ! Forward: type 3, iflag = -1  =>  F(k) = sum_j c_j exp(-i k.(r_j-kref))
+         ! Single type-3 plan (iflag = -1): forward via execute, backward (iflag = +1) via execute_adjoint
          call finufft_makeplan(3, 3, n_modes, -1, ntrans, real(self%nufft_tol, c_double), &
                                self%plan_r2k, opts, ier)
          if (ier /= 0) then
@@ -2046,22 +2064,6 @@ contains
                              nk_npts, self%xk, self%yk, self%zk, ier)
          if (ier /= 0) then
             call fatal_error(error, "molecular trafo: FINUFFT setpts (forward) failed")
-            call molecular_trafo_free_plans(self)
-            return
-         end if
-
-         ! Backward: type 3, iflag = +1  =>  c_j = sum_k F(k) exp(+i k.(r_j-kref))
-         call finufft_makeplan(3, 3, n_modes, 1, ntrans, real(self%nufft_tol, c_double), &
-                               self%plan_k2r, opts, ier)
-         if (ier /= 0) then
-            call fatal_error(error, "molecular trafo: FINUFFT makeplan (backward) failed")
-            call molecular_trafo_free_plans(self)
-            return
-         end if
-         call finufft_setpts(self%plan_k2r, nk_npts, self%xk, self%yk, self%zk, &
-                             m_npts, self%xj, self%yj, self%zj, ier)
-         if (ier /= 0) then
-            call fatal_error(error, "molecular trafo: FINUFFT setpts (backward) failed")
             call molecular_trafo_free_plans(self)
             return
          end if
@@ -2081,15 +2083,21 @@ contains
       !> Trafo instance
       class(moist_math_grid_3d_molecular_trafo_type), intent(inout) :: self
 
-      integer :: ier
+      integer :: ier, i
 
+      if (allocated(self%single)) then
+         do i = 1, size(self%single%plan)
+            if (c_associated(self%single%plan(i))) ier = finufftf_destroy(self%single%plan(i))
+         end do
+         deallocate (self%single)
+      end if
       if (self%plan_r2k /= 0_int64) then
          call finufft_destroy(self%plan_r2k, ier)
          self%plan_r2k = 0_int64
       end if
-      if (self%plan_k2r /= 0_int64) then
-         call finufft_destroy(self%plan_k2r, ier)
-         self%plan_k2r = 0_int64
+      if (self%plan_r2k_jvp /= 0_int64) then
+         call finufft_destroy(self%plan_r2k_jvp, ier)
+         self%plan_r2k_jvp = 0_int64
       end if
       if (allocated(self%xj)) deallocate (self%xj)
       if (allocated(self%yj)) deallocate (self%yj)
@@ -2098,9 +2106,13 @@ contains
       if (allocated(self%yk)) deallocate (self%yk)
       if (allocated(self%zk)) deallocate (self%zk)
       if (allocated(self%cj)) deallocate (self%cj)
+      if (allocated(self%fk_pad)) deallocate (self%fk_pad)
       if (allocated(self%geometry_work)) deallocate (self%geometry_work)
       self%ntrans = 0
+      self%ntrans_plan = 0
       self%is_type12 = .false.
+      self%relaxed_jvp = .false.
+      self%is_packed = .false.
    end subroutine molecular_trafo_free_plans
 
    !> Free plans and scratch; detach grid
@@ -2130,6 +2142,7 @@ contains
       self%geom_generation = -1
       self%grid => source%grid
       self%nufft_tol = source%nufft_tol
+      self%jvp_tol = source%jvp_tol
       self%want_type12 = source%want_type12
    end subroutine molecular_trafo_assign
 
@@ -2196,15 +2209,10 @@ contains
       !> Error handling
       type(error_type), allocatable, intent(out) :: error
 
-      integer :: it, nv
-
       call molecular_trafo_check_ready(self, shape(f_r), shape(f_k), error)
       if (allocated(error)) return
-      nv = size(f_r, 2)
-      ! Strengths c_j = w_j * f(r_j); real -> complex assignment zeroes imag
-      do it = 1, nv
-         self%cj(:, it) = self%grid%w*f_r(:, it)
-      end do
+      ! Strengths c_j = w_j * f(r_j), paired into complex channels when packed
+      call molecular_pack_real_weighted(self, f_r)
       call molecular_execute_forward(self, f_k, error)
    end subroutine molecular_trafo_fft_r2k
 
@@ -2228,19 +2236,354 @@ contains
       !> Error handling
       type(error_type), allocatable, intent(out) :: error
 
-      integer :: it, nv
       real(wp) :: scale
 
       call molecular_trafo_check_ready(self, shape(f_r), shape(f_k), error)
       if (allocated(error)) return
-      nv = size(f_k, 2)
       call molecular_execute_backward(self, f_k, error)
       if (allocated(error)) return
       scale = (self%grid%dkx*self%grid%dky*self%grid%dkz)/two_pi_cubed
-      do it = 1, nv
-         f_r(:, it) = scale*real(self%cj(:, it), wp)
-      end do
+      call molecular_unpack_real_scaled(self, scale, f_r)
    end subroutine molecular_trafo_fft_k2r
+
+   !> Plan options common to the double and single precision transforms
+   !>
+   !> @param[in] self      Bound transform
+   !> @param[in] relaxed   Use the early Krylov upsampling policy
+   !> @param[out] opts     FINUFFT options
+   !> @param[out] n_modes  Lattice dimensions, including any padding
+   subroutine molecular_plan_options(self, relaxed, opts, n_modes)
+      !> Bound transform
+      class(moist_math_grid_3d_molecular_trafo_type), intent(in) :: self
+      !> Select the early Krylov plan
+      logical, intent(in) :: relaxed
+      !> FINUFFT options
+      type(finufft_opts), intent(out) :: opts
+      !> Lattice dimensions
+      integer(int64), intent(out) :: n_modes(3)
+
+      call finufft_default_opts(opts)
+      if (relaxed) then
+         ! Let FINUFFT select the oversampling for tighter Krylov tolerances.
+         opts%upsampfac = merge(jvp_nufft_upsampfac, 0.0_c_double, self%jvp_tol >= 1.0e-3_wp)
+      else
+         opts%upsampfac = real(self%grid%nufft_upsampfac, c_double)
+      end if
+      ! CMCL modes: -N/2 .. N/2-1 (or -N/2 .. N/2 when padded), x fastest
+      opts%modeord = 0
+      ! Explicit worker count: FINUFFT would otherwise take omp_get_max_threads
+      opts%nthreads = int(self%grid%team_size(), c_int)
+      opts%spread_nthr_atomic = 16_c_int
+      ! FINUFFT auto spread_thread=2 parallelizes only across batchSize transforms,
+      ! under-utilizing threads when ntrans_plan < team_size (e.g. water on multi-core nodes)
+      if (self%ntrans_plan < self%grid%team_size()) then
+         opts%spread_thread = 1_c_int
+      else
+         opts%spread_thread = 2_c_int
+      end if
+      n_modes = [self%grid%nkx, self%grid%nky, self%grid%nkz]
+      if (self%is_packed) n_modes = n_modes + 1_int64
+   end subroutine molecular_plan_options
+
+   !> The single-precision route needs packed type-1/2 plans and a compatible tolerance
+   !>
+   !> @param[in] self  Prepared transform
+   pure logical function molecular_supports_jvp_sp(self) result(supported)
+      !> Prepared transform
+      class(moist_math_grid_3d_molecular_trafo_type), intent(in) :: self
+
+      supported = self%is_packed .and. self%nufft_tol >= 1.0e-7_wp
+      if (supported) supported = self%geom_generation == self%grid%geom_generation
+   end function molecular_supports_jvp_sp
+
+   !> Get the optional single-precision transform, returning null on any failure
+   !>
+   !> @param[inout] self     Transform and private plan storage
+   !> @param[in] shape_r     Real-space shape
+   !> @param[in] shape_k     Reciprocal-space shape
+   !> @param[in] relaxed     Select the early plan
+   !> @param[out] plan       Borrowed handle, valid until destroy or reprepare
+   subroutine molecular_single_plan(self, shape_r, shape_k, relaxed, plan)
+      !> Transform and private plan storage
+      class(moist_math_grid_3d_molecular_trafo_type), intent(inout) :: self
+      !> Real and reciprocal-space shapes
+      integer, intent(in) :: shape_r(2), shape_k(2)
+      !> Select the early plan
+      logical, intent(in) :: relaxed
+      !> Borrowed handle
+      type(c_ptr), intent(out) :: plan
+      type(molecular_jvp_workspace), allocatable :: work
+      type(error_type), allocatable :: error
+      type(finufft_opts) :: opts
+      integer :: idx, n, stat
+      integer(c_int) :: ier
+      integer(int64) :: modes(3)
+      real(sp) :: tol, dummy(1)
+      logical :: use_relaxed
+
+      plan = c_null_ptr
+      if (.not. self%supports_jvp_sp()) return
+      call molecular_trafo_check_ready(self, shape_r, shape_k, error)
+      if (allocated(error)) return
+
+      n = shape_r(1)
+      if (.not. allocated(self%single)) then
+         allocate (work, stat=stat)
+         if (stat /= 0) return
+         allocate (work%xyz(n, 3), stat=stat)
+         if (stat == 0) allocate (work%weight(n), stat=stat)
+         if (stat == 0) allocate (work%cj(n, self%ntrans_plan), stat=stat)
+         if (stat == 0) allocate (work%fk_pad(size(self%fk_pad, 1), self%ntrans_plan), stat=stat)
+         if (stat /= 0) return
+         work%xyz(:, 1) = real(self%xj, sp)
+         work%xyz(:, 2) = real(self%yj, sp)
+         work%xyz(:, 3) = real(self%zj, sp)
+         work%weight(:) = real(self%grid%w, sp)
+         call move_alloc(work, self%single)
+      end if
+
+      use_relaxed = relaxed .and. self%relaxed_jvp
+      idx = merge(2, 1, use_relaxed)
+      associate (handle => self%single%plan(idx), xyz => self%single%xyz)
+         if (.not. c_associated(handle)) then
+            call molecular_plan_options(self, use_relaxed, opts, modes)
+            ! The default 1e-7 target lies just below the floor for float plans.
+            tol = max(epsilon(1.0_sp), real(merge(self%jvp_tol, self%nufft_tol, use_relaxed), sp))
+            ier = finufftf_makeplan(1, 3, modes, -1, self%ntrans_plan, tol, handle, opts)
+            if (ier /= 0) then
+               handle = c_null_ptr
+               return
+            end if
+            dummy = 0.0_sp
+            ier = finufftf_setpts(handle, int(n, int64), xyz(:, 1), xyz(:, 2), xyz(:, 3), &
+               & 0_int64, dummy, dummy, dummy)
+            if (ier /= 0) then
+               ier = finufftf_destroy(handle)
+               handle = c_null_ptr
+               return
+            end if
+         end if
+         plan = handle
+      end associate
+   end subroutine molecular_single_plan
+
+   !> Packed single-precision transform. For the transpose, move W and D to the inverse.
+   !>
+   !> @param[inout] self       Prepared transform
+   !> @param[in] dc            Closure derivative for the forward product only
+   !> @param[in] x             Input field (ngrid, nv)
+   !> @param[out] f_k          Transformed product (npts_k, nv)
+   !> @param[in] relaxed       Request the early Krylov tolerance
+   !> @param[out] ok           False requests a double-precision retry
+   subroutine molecular_fft_r2k_sp(self, dc, x, f_k, relaxed, ok)
+      !> Prepared transform
+      class(moist_math_grid_3d_molecular_trafo_type), intent(inout) :: self
+      real(sp), contiguous, optional, intent(in) :: dc(:, :)
+      real(sp), contiguous, intent(in) :: x(:, :)
+      !> Transformed product (npts_k, nv)
+      complex(sp), contiguous, intent(out) :: f_k(:, :)
+      !> Select the early plan
+      logical, intent(in) :: relaxed
+      !> Execution status
+      logical, intent(out) :: ok
+      type(c_ptr) :: plan
+      integer :: i, ip, c, nv, nt
+
+      ok = .false.
+      if (present(dc)) then
+         if (any(shape(dc) /= shape(x))) return
+      end if
+      call molecular_single_plan(self, shape(x), shape(f_k), relaxed, plan)
+      if (.not. c_associated(plan)) return
+      nv = self%ntrans
+      nt = self%grid%team_size()
+      associate (w => self%single%weight, cj => self%single%cj, fk_pad => self%single%fk_pad)
+         if (present(dc)) then
+            !$omp parallel do schedule(static) num_threads(nt) private(ip, c)
+            do i = 1, size(x, 1)
+               do ip = 1, nv/2
+                  c = 2*ip - 1
+                  cj(i, ip) = cmplx(w(i)*dc(i, c)*x(i, c), w(i)*dc(i, c+1)*x(i, c+1), sp)
+               end do
+               if (mod(nv, 2) == 1) cj(i, self%ntrans_plan) = cmplx(w(i)*dc(i, nv)*x(i, nv), 0.0_sp, sp)
+            end do
+            !$omp end parallel do
+         else
+            !$omp parallel do schedule(static) num_threads(nt) private(ip, c)
+            do i = 1, size(x, 1)
+               do ip = 1, nv/2
+                  c = 2*ip - 1
+                  cj(i, ip) = cmplx(x(i, c), x(i, c+1), sp)
+               end do
+               if (mod(nv, 2) == 1) cj(i, self%ntrans_plan) = cmplx(x(i, nv), 0.0_sp, sp)
+            end do
+            !$omp end parallel do
+         end if
+         if (finufftf_execute(plan, cj, fk_pad) /= 0) return
+         call molecular_unpack_forward_sp(self%grid, fk_pad, f_k)
+      end associate
+      ok = .true.
+   end subroutine molecular_fft_r2k_sp
+
+   !> Subtract the single-precision inverse transform from a real field on unpack
+   !>
+   !> @param[inout] self       Prepared transform
+   !> @param[in] f_k           Reciprocal field (npts_k, nv)
+   !> @param[in] x             Real field (ngrid, nv)
+   !> @param[out] y            Field minus inverse transform (ngrid, nv)
+   !> @param[in] relaxed       Request the early Krylov tolerance
+   !> @param[out] ok           False requests a double-precision retry
+   !> @param[in] dc            Closure derivative for the transpose product only
+   subroutine molecular_fft_k2r_sp(self, f_k, x, y, relaxed, ok, dc)
+      !> Prepared transform
+      class(moist_math_grid_3d_molecular_trafo_type), intent(inout) :: self
+      !> Reciprocal field (npts_k, nv)
+      complex(sp), contiguous, intent(in) :: f_k(:, :)
+      !> Real field (ngrid, nv)
+      real(sp), contiguous, intent(in) :: x(:, :)
+      !> Field minus inverse transform (ngrid, nv)
+      real(sp), contiguous, intent(out) :: y(:, :)
+      !> Select the early plan
+      logical, intent(in) :: relaxed
+      !> Execution status
+      logical, intent(out) :: ok
+      real(sp), contiguous, optional, intent(in) :: dc(:, :)
+      type(c_ptr) :: plan
+      integer :: i, ip, c, nv, nt
+      real(sp) :: scale
+
+      ok = .false.
+      if (any(shape(y) /= shape(x))) return
+      if (present(dc)) then
+         if (any(shape(dc) /= shape(x))) return
+      end if
+      call molecular_single_plan(self, shape(x), shape(f_k), relaxed, plan)
+      if (.not. c_associated(plan)) return
+      nv = self%ntrans
+      nt = self%grid%team_size()
+      scale = real((self%grid%dkx*self%grid%dky*self%grid%dkz)/two_pi_cubed, sp)
+      associate (cj => self%single%cj, fk_pad => self%single%fk_pad, w => self%single%weight)
+         call molecular_pack_backward_sp(self%grid, fk_pad, f_k)
+         if (finufftf_execute_adjoint(plan, cj, fk_pad) /= 0) return
+         if (present(dc)) then
+            !$omp parallel do schedule(static) num_threads(nt) private(ip, c)
+            do i = 1, size(x, 1)
+               do ip = 1, nv/2
+                  c = 2*ip - 1
+                  y(i, c) = x(i, c) - scale*w(i)*dc(i, c)*real(cj(i, ip), sp)
+                  y(i, c+1) = x(i, c+1) - scale*w(i)*dc(i, c+1)*aimag(cj(i, ip))
+               end do
+               if (mod(nv, 2) == 1) y(i, nv) = x(i, nv) - scale*w(i)*dc(i, nv)*real(cj(i, self%ntrans_plan), sp)
+            end do
+            !$omp end parallel do
+         else
+            !$omp parallel do schedule(static) num_threads(nt) private(ip, c)
+            do i = 1, size(x, 1)
+               do ip = 1, nv/2
+                  c = 2*ip - 1
+                  y(i, c) = x(i, c) - scale*real(cj(i, ip), sp)
+                  y(i, c+1) = x(i, c+1) - scale*aimag(cj(i, ip))
+               end do
+               if (mod(nv, 2) == 1) y(i, nv) = x(i, nv) - scale*real(cj(i, self%ntrans_plan), sp)
+            end do
+            !$omp end parallel do
+         end if
+      end associate
+      ok = .true.
+   end subroutine molecular_fft_k2r_sp
+
+   !> Lazily create the relaxed-tolerance FINUFFT plan for inexact Krylov JVPs
+   !>
+   !> @param[in,out] self   Prepared trafo instance
+   !> Failure of this optional plan leaves both directions on the full plan.
+   subroutine molecular_ensure_jvp_plan(self)
+      !> Prepared trafo instance
+      class(moist_math_grid_3d_molecular_trafo_type), intent(inout) :: self
+      type(finufft_opts) :: opts
+      integer(int64) :: n_modes(3), m_npts, no_targets
+      real(c_double) :: dummy(1)
+      integer :: ier
+
+      if (self%plan_r2k_jvp /= 0_int64) return
+      if (.not. self%relaxed_jvp) return
+
+      call molecular_plan_options(self, .true., opts, n_modes)
+      m_npts = int(self%grid%ngrid, int64)
+      no_targets = 0_int64
+      dummy = 0.0_c_double
+
+      call finufft_makeplan(1, 3, n_modes, -1, self%ntrans_plan, real(self%jvp_tol, c_double), &
+                            self%plan_r2k_jvp, opts, ier)
+      if (ier /= 0) then
+         self%plan_r2k_jvp = 0_int64
+         self%relaxed_jvp = .false.
+         return
+      end if
+      call finufft_setpts(self%plan_r2k_jvp, m_npts, self%xj, self%yj, self%zj, &
+                          no_targets, dummy, dummy, dummy, ier)
+      if (ier /= 0) then
+         call finufft_destroy(self%plan_r2k_jvp, ier)
+         self%plan_r2k_jvp = 0_int64
+         self%relaxed_jvp = .false.
+      end if
+   end subroutine molecular_ensure_jvp_plan
+
+   !> Forward NUFFT for Krylov products with an optional relaxed type-1/2 plan
+   !>
+   !> @param[in,out] self   Trafo instance
+   !> @param[in,out] f_r    Real-space field block, shape (ngrid, nv)
+   !> @param[out]    f_k    Reciprocal-space field block, shape (npts_k, nv)
+   !> @param[out]    error  Error handling
+   subroutine molecular_trafo_fft_r2k_jvp(self, f_r, f_k, error)
+      !> Trafo instance
+      class(moist_math_grid_3d_molecular_trafo_type), intent(inout) :: self
+      !> Real-space field block, shape (ngrid, nv)
+      real(wp), intent(inout), contiguous, target :: f_r(:, :)
+      !> Reciprocal-space field block, shape (npts_k, nv)
+      complex(wp), intent(out), contiguous, target :: f_k(:, :)
+      !> Error handling
+      type(error_type), allocatable, intent(out) :: error
+
+      call molecular_trafo_check_ready(self, shape(f_r), shape(f_k), error)
+      if (allocated(error)) return
+      call molecular_ensure_jvp_plan(self)
+      call molecular_pack_real_weighted(self, f_r)
+      if (self%plan_r2k_jvp /= 0_int64) then
+         call molecular_execute_forward(self, f_k, error, plan_override=self%plan_r2k_jvp)
+      else
+         call molecular_execute_forward(self, f_k, error)
+      end if
+   end subroutine molecular_trafo_fft_r2k_jvp
+
+   !> Backward NUFFT for Krylov products with an optional relaxed type-1/2 plan
+   !>
+   !> @param[in,out] self   Trafo instance
+   !> @param[in,out] f_k    Reciprocal-space field block, shape (npts_k, nv)
+   !> @param[out]    f_r    Real-space field block, shape (ngrid, nv)
+   !> @param[out]    error  Error handling
+   subroutine molecular_trafo_fft_k2r_jvp(self, f_k, f_r, error)
+      !> Trafo instance
+      class(moist_math_grid_3d_molecular_trafo_type), intent(inout) :: self
+      !> Reciprocal-space field block, shape (npts_k, nv)
+      complex(wp), intent(inout), contiguous, target :: f_k(:, :)
+      !> Real-space field block, shape (ngrid, nv)
+      real(wp), intent(out), contiguous, target :: f_r(:, :)
+      !> Error handling
+      type(error_type), allocatable, intent(out) :: error
+      real(wp) :: scale
+
+      call molecular_trafo_check_ready(self, shape(f_r), shape(f_k), error)
+      if (allocated(error)) return
+      call molecular_ensure_jvp_plan(self)
+      if (self%plan_r2k_jvp /= 0_int64) then
+         call molecular_execute_backward(self, f_k, error, plan_override=self%plan_r2k_jvp)
+      else
+         call molecular_execute_backward(self, f_k, error)
+      end if
+      if (allocated(error)) return
+      scale = (self%grid%dkx*self%grid%dky*self%grid%dkz)/two_pi_cubed
+      call molecular_unpack_real_scaled(self, scale, f_r)
+   end subroutine molecular_trafo_fft_k2r_jvp
 
    !> Transpose of the quadrature-weighted forward NUFFT
    !>
@@ -2261,15 +2604,12 @@ contains
       real(wp), intent(out), contiguous, target :: f_r(:, :)
       !> Invalid state or shapes, or transform failure
       type(error_type), allocatable, intent(out) :: error
-      integer :: it
 
       call molecular_trafo_check_ready(self, shape(f_r), shape(f_k), error)
       if (allocated(error)) return
       call molecular_execute_backward(self, f_k, error)
       if (allocated(error)) return
-      do it = 1, size(f_r, 2)
-         f_r(:, it) = self%grid%w*real(self%cj(:, it), wp)
-      end do
+      call molecular_unpack_real_weighted(self, f_r)
    end subroutine molecular_trafo_fft_r2k_adj
 
    !> Transpose of the normalized backward NUFFT
@@ -2290,15 +2630,12 @@ contains
       complex(wp), intent(out), contiguous, target :: f_k(:, :)
       !> Invalid state or shapes, or transform failure
       type(error_type), allocatable, intent(out) :: error
-      integer :: it
       real(wp) :: scale
 
       call molecular_trafo_check_ready(self, shape(f_r), shape(f_k), error)
       if (allocated(error)) return
       scale = (self%grid%dkx*self%grid%dky*self%grid%dkz)/two_pi_cubed
-      do it = 1, size(f_r, 2)
-         self%cj(:, it) = scale*f_r(:, it)
-      end do
+      call molecular_pack_real_scaled(self, f_r, scale)
       call molecular_execute_forward(self, f_k, error)
    end subroutine molecular_trafo_fft_k2r_adj
 
@@ -2337,7 +2674,7 @@ contains
       if (allocated(error)) return
       !$omp parallel do schedule(static) num_threads(nt)
       do i = 1, self%grid%ngrid
-         acc%w_w(i) = acc%w_w(i) + sum(fourier_measure_adjoint(f_r(i, :), self%cj(i, :)))
+         acc%w_w(i) = acc%w_w(i) + molecular_measure_dot(self, f_r, i)
       end do
       !$omp end parallel do
       do axis = 1, 3
@@ -2352,7 +2689,7 @@ contains
          reference = 0.0_wp
          !$omp parallel do schedule(static) num_threads(nt) private(contribution) reduction(+:reference)
          do i = 1, self%grid%ngrid
-            contribution = sum(fourier_position_adjoint(self%grid%w(i)*f_r(i, :), self%cj(i, :)))
+            contribution = molecular_position_dot(self, self%grid%w(i), f_r, i)
             acc%w_xyz(axis, i) = acc%w_xyz(axis, i) + contribution
             reference = reference - contribution
          end do
@@ -2405,7 +2742,7 @@ contains
          reference = 0.0_wp
          !$omp parallel do schedule(static) num_threads(nt) private(contribution) reduction(+:reference)
          do i = 1, self%grid%ngrid
-            contribution = sum(fourier_position_adjoint(scale*w_r(i, :), self%cj(i, :)))
+            contribution = molecular_position_dot(self, scale, w_r, i)
             acc%w_xyz(axis, i) = acc%w_xyz(axis, i) + contribution
             reference = reference - contribution
          end do
@@ -2415,45 +2752,335 @@ contains
       call self%grid%check_volume_adjoint(acc, error)
    end subroutine molecular_trafo_k2r_geometry
 
+   !> Pack quadrature-weighted real fields into complex FINUFFT source channels
+   subroutine molecular_pack_real_weighted(self, f_r)
+      class(moist_math_grid_3d_molecular_trafo_type), intent(inout) :: self
+      real(wp), intent(in) :: f_r(:, :)
+      integer :: i, ip, c1, c2, nv, ngrid, nt
+
+      ngrid = self%grid%ngrid
+      nv = size(f_r, 2)
+      nt = self%grid%team_size()
+      if (self%is_packed) then
+         do ip = 1, self%ntrans_plan
+            c1 = 2*ip - 1
+            c2 = 2*ip
+            if (c2 <= nv) then
+               !$omp parallel do schedule(static) num_threads(nt)
+               do i = 1, ngrid
+                  self%cj(i, ip) = cmplx(self%grid%w(i)*f_r(i, c1), self%grid%w(i)*f_r(i, c2), wp)
+               end do
+               !$omp end parallel do
+            else
+               !$omp parallel do schedule(static) num_threads(nt)
+               do i = 1, ngrid
+                  self%cj(i, ip) = cmplx(self%grid%w(i)*f_r(i, c1), 0.0_wp, wp)
+               end do
+               !$omp end parallel do
+            end if
+         end do
+      else
+         do ip = 1, nv
+            !$omp parallel do schedule(static) num_threads(nt)
+            do i = 1, ngrid
+               self%cj(i, ip) = cmplx(self%grid%w(i)*f_r(i, ip), 0.0_wp, wp)
+            end do
+            !$omp end parallel do
+         end do
+      end if
+   end subroutine molecular_pack_real_weighted
+
+   !> Pack uniformly scaled real fields into complex FINUFFT source channels
+   subroutine molecular_pack_real_scaled(self, f_r, scale)
+      class(moist_math_grid_3d_molecular_trafo_type), intent(inout) :: self
+      real(wp), intent(in) :: f_r(:, :)
+      real(wp), intent(in) :: scale
+      integer :: i, ip, c1, c2, nv, ngrid, nt
+
+      ngrid = self%grid%ngrid
+      nv = size(f_r, 2)
+      nt = self%grid%team_size()
+      if (self%is_packed) then
+         do ip = 1, self%ntrans_plan
+            c1 = 2*ip - 1
+            c2 = 2*ip
+            if (c2 <= nv) then
+               !$omp parallel do schedule(static) num_threads(nt)
+               do i = 1, ngrid
+                  self%cj(i, ip) = cmplx(scale*f_r(i, c1), scale*f_r(i, c2), wp)
+               end do
+               !$omp end parallel do
+            else
+               !$omp parallel do schedule(static) num_threads(nt)
+               do i = 1, ngrid
+                  self%cj(i, ip) = cmplx(scale*f_r(i, c1), 0.0_wp, wp)
+               end do
+               !$omp end parallel do
+            end if
+         end do
+      else
+         do ip = 1, nv
+            !$omp parallel do schedule(static) num_threads(nt)
+            do i = 1, ngrid
+               self%cj(i, ip) = cmplx(scale*f_r(i, ip), 0.0_wp, wp)
+            end do
+            !$omp end parallel do
+         end do
+      end if
+   end subroutine molecular_pack_real_scaled
+
+   !> Unpack real parts of backward FINUFFT results with a uniform scalar factor
+   subroutine molecular_unpack_real_scaled(self, scale, f_r)
+      class(moist_math_grid_3d_molecular_trafo_type), intent(in) :: self
+      real(wp), intent(in) :: scale
+      real(wp), intent(out) :: f_r(:, :)
+      integer :: i, ip, c1, c2, nv, ngrid, nt
+
+      ngrid = self%grid%ngrid
+      nv = size(f_r, 2)
+      nt = self%grid%team_size()
+      if (self%is_packed) then
+         do ip = 1, self%ntrans_plan
+            c1 = 2*ip - 1
+            c2 = 2*ip
+            if (c2 <= nv) then
+               !$omp parallel do schedule(static) num_threads(nt)
+               do i = 1, ngrid
+                  f_r(i, c1) = scale*real(self%cj(i, ip), wp)
+                  f_r(i, c2) = scale*real(aimag(self%cj(i, ip)), wp)
+               end do
+               !$omp end parallel do
+            else
+               !$omp parallel do schedule(static) num_threads(nt)
+               do i = 1, ngrid
+                  f_r(i, c1) = scale*real(self%cj(i, ip), wp)
+               end do
+               !$omp end parallel do
+            end if
+         end do
+      else
+         do ip = 1, nv
+            !$omp parallel do schedule(static) num_threads(nt)
+            do i = 1, ngrid
+               f_r(i, ip) = scale*real(self%cj(i, ip), wp)
+            end do
+            !$omp end parallel do
+         end do
+      end if
+   end subroutine molecular_unpack_real_scaled
+
+   !> Unpack real parts of backward FINUFFT results multiplied by quadrature weights
+   subroutine molecular_unpack_real_weighted(self, f_r)
+      class(moist_math_grid_3d_molecular_trafo_type), intent(in) :: self
+      real(wp), intent(out) :: f_r(:, :)
+      integer :: i, ip, c1, c2, nv, ngrid, nt
+
+      ngrid = self%grid%ngrid
+      nv = size(f_r, 2)
+      nt = self%grid%team_size()
+      if (self%is_packed) then
+         do ip = 1, self%ntrans_plan
+            c1 = 2*ip - 1
+            c2 = 2*ip
+            if (c2 <= nv) then
+               !$omp parallel do schedule(static) num_threads(nt)
+               do i = 1, ngrid
+                  f_r(i, c1) = self%grid%w(i)*real(self%cj(i, ip), wp)
+                  f_r(i, c2) = self%grid%w(i)*real(aimag(self%cj(i, ip)), wp)
+               end do
+               !$omp end parallel do
+            else
+               !$omp parallel do schedule(static) num_threads(nt)
+               do i = 1, ngrid
+                  f_r(i, c1) = self%grid%w(i)*real(self%cj(i, ip), wp)
+               end do
+               !$omp end parallel do
+            end if
+         end do
+      else
+         do ip = 1, nv
+            !$omp parallel do schedule(static) num_threads(nt)
+            do i = 1, ngrid
+               f_r(i, ip) = self%grid%w(i)*real(self%cj(i, ip), wp)
+            end do
+            !$omp end parallel do
+         end do
+      end if
+   end subroutine molecular_unpack_real_weighted
+
+   !> Measure pullback contraction for point `i` across all `nv` channels
+   pure function molecular_measure_dot(self, f_r, i) result(total)
+      class(moist_math_grid_3d_molecular_trafo_type), intent(in) :: self
+      real(wp), intent(in) :: f_r(:, :)
+      integer, intent(in) :: i
+      real(wp) :: total
+      integer :: ip, c1, c2, nv
+
+      nv = size(f_r, 2)
+      if (self%is_packed) then
+         total = 0.0_wp
+         do ip = 1, self%ntrans_plan
+            c1 = 2*ip - 1
+            c2 = 2*ip
+            total = total + fourier_measure_adjoint(f_r(i, c1), cmplx(real(self%cj(i, ip), wp), 0.0_wp, wp))
+            if (c2 <= nv) then
+               total = total + fourier_measure_adjoint(f_r(i, c2), cmplx(real(aimag(self%cj(i, ip)), wp), 0.0_wp, wp))
+            end if
+         end do
+      else
+         total = sum(fourier_measure_adjoint(f_r(i, :), self%cj(i, :)))
+      end if
+   end function molecular_measure_dot
+
+   !> Position pullback contraction for point `i` across all `nv` channels
+   pure function molecular_position_dot(self, factor, field, i) result(total)
+      class(moist_math_grid_3d_molecular_trafo_type), intent(in) :: self
+      real(wp), intent(in) :: factor
+      real(wp), intent(in) :: field(:, :)
+      integer, intent(in) :: i
+      real(wp) :: total
+      integer :: ip, c1, c2, nv
+
+      nv = size(field, 2)
+      if (self%is_packed) then
+         total = 0.0_wp
+         do ip = 1, self%ntrans_plan
+            c1 = 2*ip - 1
+            c2 = 2*ip
+            total = total + fourier_position_adjoint(factor*field(i, c1), cmplx(real(self%cj(i, ip), wp), 0.0_wp, wp))
+            if (c2 <= nv) then
+               total = total + fourier_position_adjoint(factor*field(i, c2), cmplx(real(aimag(self%cj(i, ip)), wp), 0.0_wp, wp))
+            end if
+         end do
+      else
+         total = sum(fourier_position_adjoint(factor*field(i, :), self%cj(i, :)))
+      end if
+   end function molecular_position_dot
+
+   !> Recover paired real-input Fourier transforms from the symmetric padded k-grid
+   !>
+   !> @param[in] grid          Molecular lattice
+   !> @param[in] fk_pad  Packed coefficients on the padded grid
+   !> @param[out] f_k      Coefficients on the physical lattice
+   subroutine molecular_unpack_forward(grid, fk_pad, f_k)
+      !> Molecular lattice
+      class(moist_math_grid_3d_molecular_type), intent(in) :: grid
+      !> Packed coefficients on the padded grid (npts_k_pad, ntrans_plan)
+      complex(wp), contiguous, intent(in) :: fk_pad(:, :)
+      !> Coefficients on the physical lattice (npts_k, nv)
+      complex(wp), contiguous, intent(out) :: f_k(:, :)
+      integer, parameter :: rp = wp
+      include "packed_forward.inc"
+   end subroutine molecular_unpack_forward
+
+   !> Single-precision version of molecular_unpack_forward
+   !>
+   !> @param[in] grid          Molecular lattice
+   !> @param[in] fk_pad  Packed coefficients on the padded grid
+   !> @param[out] f_k      Coefficients on the physical lattice
+   subroutine molecular_unpack_forward_sp(grid, fk_pad, f_k)
+      !> Molecular lattice
+      class(moist_math_grid_3d_molecular_type), intent(in) :: grid
+      !> Packed coefficients on the padded grid (npts_k_pad, ntrans_plan)
+      complex(sp), contiguous, intent(in) :: fk_pad(:, :)
+      !> Coefficients on the physical lattice (npts_k, nv)
+      complex(sp), contiguous, intent(out) :: f_k(:, :)
+      integer, parameter :: rp = sp
+      include "packed_forward.inc"
+   end subroutine molecular_unpack_forward_sp
+
+   !> Pack arbitrary complex reciprocal fields onto the symmetric padded k-grid for 2-for-1 backward NUFFT
+   !>
+   !> @param[in] grid          Molecular lattice
+   !> @param[out] fk_pad  Packed coefficients on the padded grid
+   !> @param[in] f_k      Coefficients on the physical lattice
+   subroutine molecular_pack_backward(grid, fk_pad, f_k)
+      !> Molecular lattice
+      class(moist_math_grid_3d_molecular_type), intent(in) :: grid
+      !> Packed coefficients on the padded grid (npts_k_pad, ntrans_plan)
+      complex(wp), contiguous, intent(out) :: fk_pad(:, :)
+      !> Coefficients on the physical lattice (npts_k, nv)
+      complex(wp), contiguous, intent(in) :: f_k(:, :)
+      integer, parameter :: rp = wp
+      include "packed_backward.inc"
+   end subroutine molecular_pack_backward
+
+   !> Single-precision version of molecular_pack_backward
+   !>
+   !> @param[in] grid          Molecular lattice
+   !> @param[out] fk_pad  Packed coefficients on the padded grid
+   !> @param[in] f_k      Coefficients on the physical lattice
+   subroutine molecular_pack_backward_sp(grid, fk_pad, f_k)
+      !> Molecular lattice
+      class(moist_math_grid_3d_molecular_type), intent(in) :: grid
+      !> Packed coefficients on the padded grid (npts_k_pad, ntrans_plan)
+      complex(sp), contiguous, intent(out) :: fk_pad(:, :)
+      !> Coefficients on the physical lattice (npts_k, nv)
+      complex(sp), contiguous, intent(in) :: f_k(:, :)
+      integer, parameter :: rp = sp
+      include "packed_backward.inc"
+   end subroutine molecular_pack_backward_sp
+
    !> Unweighted Fourier sums shared by the forward transforms and adjoints
    !>
    !> @param[in,out] self Trafo instance, strengths read from its cj buffer
    !> @param[out] f_k Reciprocal-space result (npts_k, nv)
    !> @param[out] error FINUFFT failure
-   subroutine molecular_execute_forward(self, f_k, error)
+   subroutine molecular_execute_forward(self, f_k, error, plan_override)
       !> Trafo instance, strengths read from its cj buffer
       class(moist_math_grid_3d_molecular_trafo_type), intent(inout) :: self
       !> Reciprocal-space result (npts_k, nv)
       complex(wp), intent(out), contiguous, target :: f_k(:, :)
       !> FINUFFT failure
       type(error_type), allocatable, intent(out) :: error
+      !> Optional FINUFFT plan handle overriding `self%plan_r2k`
+      integer(int64), intent(in), optional :: plan_override
+      integer(int64) :: plan
       integer :: ier
 
-      call finufft_execute(self%plan_r2k, self%cj, f_k, ier)
-      if (ier /= 0) call fatal_error(error, "molecular trafo: FINUFFT execute (forward) failed")
+      plan = self%plan_r2k
+      if (present(plan_override)) plan = plan_override
+      if (self%is_packed) then
+         call finufft_execute(plan, self%cj, self%fk_pad, ier)
+         if (ier /= 0) then
+            call fatal_error(error, "molecular trafo: FINUFFT execute (forward) failed")
+            return
+         end if
+         call molecular_unpack_forward(self%grid, self%fk_pad, f_k)
+      else
+         call finufft_execute(plan, self%cj, f_k, ier)
+         if (ier /= 0) call fatal_error(error, "molecular trafo: FINUFFT execute (forward) failed")
+      end if
    end subroutine molecular_execute_forward
 
-   !> Unweighted backward Fourier sums into the cj buffer
+   !> Unweighted backward Fourier sums into the cj buffer via `finufft_execute_adjoint`
    !>
-   !> - Type 2: mode input fk, point output cj
-   !> - Type 3 reverses the argument roles
+   !> - Reuses the single forward plan's sorted points for both type 1/2 and type 3
+   !> - For adjoint of type 1 and type 3, fk is input and cj is output with opposite sign
    !>
-   !> @param[in,out] self Trafo instance, result stored in its cj buffer
-   !> @param[in,out] f_k Reciprocal-space input (npts_k, nv)
-   !> @param[out] error FINUFFT failure
-   subroutine molecular_execute_backward(self, f_k, error)
+   !> @param[in,out] self           Trafo instance, result stored in its cj buffer
+   !> @param[in,out] f_k            Reciprocal-space input (npts_k, nv)
+   !> @param[out]    error          FINUFFT failure
+   !> @param[in]     plan_override  Optional FINUFFT plan handle overriding `self%plan_r2k`
+   subroutine molecular_execute_backward(self, f_k, error, plan_override)
       !> Trafo instance, result stored in its cj buffer
       class(moist_math_grid_3d_molecular_trafo_type), intent(inout) :: self
       !> Reciprocal-space input (npts_k, nv)
       complex(wp), intent(inout), contiguous, target :: f_k(:, :)
       !> FINUFFT failure
       type(error_type), allocatable, intent(out) :: error
+      !> Optional FINUFFT plan handle overriding `self%plan_r2k`
+      integer(int64), intent(in), optional :: plan_override
+      integer(int64) :: plan
       integer :: ier
 
-      if (self%is_type12) then
-         call finufft_execute(self%plan_k2r, self%cj, f_k, ier)
+      plan = self%plan_r2k
+      if (present(plan_override)) plan = plan_override
+      if (self%is_packed) then
+         call molecular_pack_backward(self%grid, self%fk_pad, f_k)
+         call finufft_execute_adjoint(plan, self%cj, self%fk_pad, ier)
       else
-         call finufft_execute(self%plan_k2r, f_k, self%cj, ier)
+         call finufft_execute_adjoint(plan, self%cj, f_k, ier)
       end if
       if (ier /= 0) call fatal_error(error, "molecular trafo: FINUFFT execute (backward) failed")
    end subroutine molecular_execute_backward

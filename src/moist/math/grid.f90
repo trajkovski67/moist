@@ -34,7 +34,8 @@ module moist_math_grid
       & moist_math_grid_radial_mapping_linear_type, new_linear_mapping, &
       & moist_math_grid_radial_mapping_becke_type, new_becke_mapping, &
       & moist_math_grid_radial_mapping_handymod_type, new_handymod_mapping, &
-      & moist_math_grid_radial_mapping_knowles_type, new_knowles_mapping
+      & moist_math_grid_radial_mapping_knowles_type, new_knowles_mapping, &
+      & moist_math_grid_radial_mapping_stretched_type, new_stretched_mapping
    use moist_math_grid_radial_grid, only: moist_math_grid_radial_type, &
       & moist_math_grid_radial_recipe_type, new_radial_grid, new_uniform_radial_pair, &
       & integrand_radial, transform_quadrature, transform_dst4
@@ -100,6 +101,8 @@ module moist_math_grid
    public :: new_handymod_mapping
    public :: moist_math_grid_radial_mapping_knowles_type
    public :: new_knowles_mapping
+   public :: moist_math_grid_radial_mapping_stretched_type
+   public :: new_stretched_mapping
    public :: moist_math_grid_radial_trafo_type
    public :: moist_math_grid_radial_trafo_dst4_type
    public :: moist_math_grid_radial_trafo_quadrature_type

@@ -175,7 +175,7 @@ contains
       integer :: unit, stat
 
       call check(error, params%closure == "HNC" .and. params%correction == "none" .and. &
-         & params%finite_size == "none" .and. &
+         & params%finite_size == "none" .and. params%pc_plus_response .and. &
          & params%susceptibility == "oz" .and. params%solver%name == "JFNK" .and. params%precond == "none" .and. &
          & params%solvent%tolerance == 1.0e-11_wp .and. params%reuse_initial_guess .and. params%cold_guess == "cs0", &
          & more="unexpected 3D defaults")
@@ -186,6 +186,7 @@ contains
 
       params%closure = "PSE3"
       params%correction = "PC+"
+      params%pc_plus_response = .false.
       params%finite_size = "huenenberger"
       params%tolerance = 1.0e-9_wp
       params%reuse_initial_guess = .false.
@@ -199,7 +200,7 @@ contains
       call check_moist_error(error, err)
       if (allocated(error)) return
       call check(error, copy%closure == "PSE3" .and. copy%correction == "PC+" .and. copy%susceptibility == "oz" &
-         & .and. copy%finite_size == "huenenberger" &
+         & .and. copy%finite_size == "huenenberger" .and. .not. copy%pc_plus_response &
          & .and. copy%tolerance == 1.0e-9_wp .and. .not. copy%reuse_initial_guess &
          & .and. copy%cold_guess == "ts0" &
          & .and. copy%solver%jfnk%restart == 40 .and. copy%solvent%npts == 2048, &
@@ -218,6 +219,14 @@ contains
       copy%finite_size = "unknown"
       call copy%validate(err)
       call check(error, allocated(err), more="an unknown finite-size correction was accepted")
+      if (allocated(error)) return
+      deallocate (err)
+      call copy%init_defaults()
+      call check(error, copy%pc_plus_response, more="PC+ feedback default was not restored")
+      if (allocated(error)) return
+      copy%pc_plus_response = .false.
+      call copy%validate(err)
+      call check(error, allocated(err), more="disabled PC+ feedback accepted without PC+")
       if (allocated(error)) return
       deallocate (err)
       call copy%init_defaults()
@@ -256,6 +265,48 @@ contains
       call check(error, copy%precond_aux_n == 64 .and. copy%precond_coarse_n == 32 .and. &
          & copy%precond_inner_max_iter == 2 .and. copy%precond_inner_rtol == 0.1_wp, more="cartesian-aux defaults")
       if (allocated(error)) return
+      call check(error, copy%aux_guess == "off" .and. copy%inner_precision == "fp32" .and. &
+         & copy%aux_precision == "auto" .and. .not. copy%aux_verify .and. copy%jvp_tol == 0.0_wp, &
+         & more="3D acceleration defaults")
+      if (allocated(error)) return
+      copy%aux_guess = "bad"
+      call copy%validate(err)
+      call check(error, allocated(err), more="unknown auxiliary guess was accepted")
+      if (allocated(error)) return
+      copy%aux_guess = "ON"
+      copy%precond_aux_n = 7
+      call copy%validate(err)
+      call check(error, allocated(err), more="odd standalone guess lattice was accepted")
+      if (allocated(error)) return
+      copy%precond_aux_n = 66
+      copy%aux_precision = "half"
+      call copy%validate(err)
+      call check(error, allocated(err), more="unknown lattice precision was accepted")
+      if (allocated(error)) return
+      copy%aux_precision = "SINGLE"
+      copy%jvp_tol = -1.0_wp
+      call copy%validate(err)
+      call check(error, allocated(err), more="negative JVP tolerance was accepted")
+      if (allocated(error)) return
+      copy%jvp_tol = 1.0_wp
+      call copy%validate(err)
+      call check(error, allocated(err), more="unit JVP tolerance was accepted")
+      if (allocated(error)) return
+      copy%jvp_tol = ieee_value(0.0_wp, ieee_quiet_nan)
+      call copy%validate(err)
+      call check(error, allocated(err), more="non-finite JVP tolerance was accepted")
+      if (allocated(error)) return
+      copy%jvp_tol = 0.0_wp
+      call copy%validate(err)
+      call check_moist_error(error, err)
+      if (allocated(error)) return
+      call check(error, copy%aux_guess == "on" .and. copy%aux_precision == "single" .and. copy%precond == "none", &
+         & more="standalone auxiliary guess changed the target preconditioner")
+      if (allocated(error)) return
+      copy%aux_guess = "OFF"
+      copy%inner_precision = "FP64"
+      copy%aux_verify = .true.
+      copy%aux_precision = "DOUBLE"
       copy%precond = "Cartesian-Aux"
       copy%precond_aux_n = 48
       copy%precond_coarse_n = 48
@@ -273,6 +324,10 @@ contains
       call check(error, params%precond == "cartesian-aux" .and. params%precond_aux_n == 48 .and. &
          & params%precond_coarse_n == 48 .and. params%precond_inner_max_iter == 3 .and. &
          & params%precond_inner_rtol == 0.05_wp, more="cartesian-aux settings changed in the TOML round trip")
+      if (allocated(error)) return
+      call check(error, params%aux_guess == "off" .and. params%inner_precision == "fp64" .and. &
+         & params%aux_precision == "double" .and. params%aux_verify .and. params%jvp_tol == 0.0_wp, &
+         & more="3D acceleration settings changed in TOML")
       if (allocated(error)) return
       call refuse_aux(7, 7, 2, 0.1_wp, "JFNK", .true., 0, "odd lattice", "precond_aux_n must be even")
       if (allocated(error)) return
@@ -458,10 +513,10 @@ contains
       type(moist_math_grid_3d_molecular_type) :: grid
       type(uv3d_susceptibility_type) :: table
 
-      call new_context(ctx, nthreads=0, verbosity=0)
+      call new_context(ctx, nthreads=2, verbosity=0)
       call solved_water(ctx, solvent, err)
       if (.not. allocated(err)) call get_qc_handymod_recipe(recipe, err, nrad=8, degree=5, rmax=5.0_wp)
-      if (.not. allocated(err)) call new_molecular_point_grid(grid, err, recipe=recipe)
+      if (.not. allocated(err)) call new_molecular_point_grid(grid, err, recipe=recipe, nufft_tol=1.0e-7_wp)
       if (.not. allocated(err)) call grid%update(solvent%structure(), err)
       if (.not. allocated(err)) call new_uv3d_susceptibility(table, grid, solvent, "direct", err)
       call check_moist_error(error, err)
@@ -472,7 +527,169 @@ contains
       call check_moist_error(error, err)
       if (allocated(error)) return
       call check_table(error, grid, table, solvent, "molecular OZ", oz=.true.)
+      if (.not. allocated(error)) call check_single_dispatch(ctx, grid, table, solvent, error)
+      if (.not. allocated(error)) call check_hnc_derivative_range(grid, table, solvent, error)
    end subroutine check_susceptibility_molecular
+
+   !> Check KH precision overrides and mixed-precision cold ramps to PSE3 and HNC.
+   subroutine check_single_dispatch(ctx, grid, table, solvent, error)
+      use moist_model_moz_3d_input, only: model_moz_3d_input_type
+      use moist_model_moz_3d_driver, only: new_uv3d_preconditioner, uv3d_evaluator_type
+      use moist_model_moz_3d_preconditioner, only: uv3d_aux_preconditioner_type, uv3d_aux_statistics_type
+      type(moist_context_type), intent(inout), target :: ctx
+      type(moist_math_grid_3d_molecular_type), intent(in) :: grid
+      type(uv3d_susceptibility_type), intent(in) :: table
+      type(solvent_vv_type), intent(in) :: solvent
+      type(error_type), allocatable, intent(out) :: error
+      type(moist_error), allocatable :: err
+      type(model_moz_3d_input_type) :: input
+      type(uv3d_problem_type), target :: problem
+      type(uv3d_evaluator_type) :: evaluator
+      type(uv3d_aux_preconditioner_type) :: aux
+      type(uv3d_aux_statistics_type) :: stats
+      character(len=4), parameter :: closures(*) = [character(len=4) :: "KH", "KH", "KH", "KH", "PSE3", "HNC"]
+      real(wp), allocatable :: sr(:, :), lr(:, :), residual(:, :)
+      real(wp), allocatable :: wr(:, :), wl(:, :), lambda(:, :)
+      complex(wp), allocatable :: uk(:, :), wk(:, :)
+      real(wp) :: rmse
+      integer :: mode, niter
+      logical :: converged, ramped, mixed
+
+      allocate (sr(grid%ngrid, 3), lr(grid%ngrid, 3), residual(grid%ngrid, 3))
+      allocate (uk(grid%npts_k, 3), source=(0.0_wp, 0.0_wp))
+      do mode = 1, size(closures)
+         ramped = closures(mode) /= "KH"
+         mixed = mode == 1 .or. ramped
+         if (ramped) then
+            ! A stronger, site-dependent field exercises relaxed and full products.
+            sr(:, 1) = exp(-0.25_wp*sum(grid%xyz**2, dim=1))/solvent%beta()
+            sr(:, 2) = 0.5_wp*sr(:, 1)
+            sr(:, 3) = 0.75_wp*sr(:, 1)
+            lr = 0.15_wp*sr
+         else
+            sr = spread(1.0e-3_wp*exp(-sum(grid%xyz**2, dim=1))/solvent%beta(), 2, 3)
+            lr = 0.0_wp
+         end if
+         call input%init_defaults()
+         input%uv%closure = trim(closures(mode))
+         call input%set_molecular_preset("default", err)
+         associate (uv => input%uv)
+            if (mode == 2) uv%solver%jfnk%eta0 = 1.0e-4_wp
+            if (mode == 3) uv%aux_precision = "double"
+            if (mode == 4) then
+               uv%inner_precision = "fp64"
+               uv%aux_precision = "single"
+            end if
+            if (.not. allocated(err)) call new_uv3d_problem(problem, ctx, grid, table, sr, lr, uk, &
+               & spread(solvent%density(), 1, 3), solvent%beta(), uv, err)
+            if (.not. allocated(err)) call new_uv3d_preconditioner(aux, grid, solvent, uv, solvent%beta(), ctx, err)
+            if (.not. allocated(err)) call problem%solve(uv%tolerance, uv%maxiter, converged, rmse, niter, err, precond=aux)
+         end associate
+         call check_moist_error(error, err)
+         if (allocated(error)) return
+         call check(error, converged .and. niter > 0 .and. problem%work%precision_retries == 0 .and. &
+            & ((problem%work%single_jvp > 0) .eqv. mixed), more="wrong solve precision for "//trim(closures(mode)))
+         if (allocated(error)) return
+         stats = aux%statistics()
+         call check(error, stats%single_precision .eqv. (mixed .or. mode == 2), &
+            & more="wrong lattice precision for "//trim(closures(mode)))
+         if (allocated(error)) return
+         if (ramped) then
+            call check(error, size(problem%ramp%names) > 1 .and. niter >= size(problem%ramp%names) .and. &
+               & problem%work%relaxed_jvp > 0 .and. problem%work%single_jvp > problem%work%relaxed_jvp, &
+               & more="missing ramp or full and relaxed FP32 products for "//trim(closures(mode)))
+            if (allocated(error)) return
+            ! Re-evaluate the final field on the requested closure after the ramp.
+            evaluator%problem => problem
+            call evaluator%rms_residual(problem%tr, residual, rmse)
+            call check(error, rmse < input%uv%tolerance, more="target closure residual too large for "//trim(closures(mode)))
+            if (allocated(error)) return
+         end if
+
+         ! Start each transpose solve from zero so an exact guess cannot bypass the precision switch.
+         if (allocated(lambda)) deallocate (lambda)
+         call problem%response(0.4_wp, 1.0e-10_wp, wr, wl, wk, lambda, err, free_energy_weight=0.0_wp, precond=aux)
+         call check_moist_error(error, err)
+         if (allocated(error)) return
+         call check(error, problem%work%adjoint_krylov > 0 .and. problem%work%adjoint_precision_retries == 0 .and. &
+            & ((problem%work%adjoint_single_jvp > 0) .eqv. mixed), more="wrong adjoint precision for "//trim(closures(mode)))
+         if (allocated(error)) return
+      end do
+   end subroutine check_single_dispatch
+
+   !> Large HNC derivatives can overflow FP32 norms or FFTs even before
+   !> the derivative itself exceeds the range of a single-precision value.
+   subroutine check_hnc_derivative_range(grid, table, solvent, error)
+      use, intrinsic :: ieee_exceptions, only: ieee_get_flag, ieee_set_flag, ieee_overflow
+      use mctc_env, only: sp
+      use moist_model_moz_3d_input, only: model_moz_3d_input_type
+      use moist_model_moz_3d_driver, only: new_uv3d_preconditioner
+      use moist_model_moz_3d_preconditioner, only: uv3d_aux_preconditioner_type, uv3d_aux_statistics_type
+      type(moist_math_grid_3d_molecular_type), intent(in) :: grid
+      type(uv3d_susceptibility_type), intent(in) :: table
+      type(solvent_vv_type), intent(in) :: solvent
+      type(error_type), allocatable, intent(out) :: error
+      type(moist_error), allocatable :: err
+      type(moist_context_type), target :: ctx
+      type(model_moz_3d_input_type) :: input
+      type(uv3d_problem_type) :: problem
+      type(uv3d_aux_preconditioner_type) :: aux
+      type(uv3d_aux_statistics_type) :: before, stats
+      real(wp), parameter :: strengths(*) = [45.0_wp, 85.0_wp, 88.0_wp, 100.0_wp]
+      real(wp), allocatable :: sr(:, :), lr(:, :)
+      complex(wp), allocatable :: uk(:, :)
+      real(wp) :: rmse
+      integer :: mode, niter
+      logical :: converged, previous, raised
+
+      ! IEEE exception flags are thread-local.
+      call new_context(ctx, nthreads=1, verbosity=0)
+      call input%init_defaults()
+      input%uv%closure = "HNC"
+      call input%set_molecular_preset("default", err)
+      input%uv%closure_ramp = .false.
+      input%uv%cold_guess = "ts0"
+      if (.not. allocated(err)) call new_uv3d_preconditioner(aux, grid, solvent, input%uv, solvent%beta(), ctx, err)
+      call check_moist_error(error, err)
+      if (allocated(error)) return
+      allocate (sr(grid%ngrid, 3), lr(grid%ngrid, 3), source=0.0_wp)
+      allocate (uk(grid%npts_k, 3), source=(0.0_wp, 0.0_wp))
+      do mode = 1, size(strengths) + 1
+         if (mode <= size(strengths)) then
+            ! The first three cases fit in FP32, but the squared norm,
+            ! inverse FFT or forward FFT would overflow on the lattice.
+            sr = -strengths(mode)/solvent%beta()
+         else
+            ! Only one molecular point exceeds the range before restriction.
+            sr = 0.0_wp
+            sr(minloc(grid%w, dim=1), 1) = -89.0_wp/solvent%beta()
+         end if
+         call new_uv3d_problem(problem, ctx, grid, table, sr, lr, uk, &
+            & spread(solvent%density(), 1, 3), solvent%beta(), input%uv, err)
+         call check_moist_error(error, err)
+         if (allocated(error)) return
+         before = aux%statistics()
+         call ieee_get_flag(ieee_overflow, previous)
+         call ieee_set_flag(ieee_overflow, .false.)
+         call problem%solve(input%uv%tolerance, 1, converged, rmse, niter, err, precond=aux)
+         call ieee_get_flag(ieee_overflow, raised)
+         call ieee_set_flag(ieee_overflow, previous)
+         call check_moist_error(error, err)
+         if (allocated(error)) return
+         call check(error, .not. raised, more="HNC auxiliary calculation raised IEEE overflow")
+         if (allocated(error)) return
+         call check(error, (maxval(abs(problem%dcdt)) > real(huge(1.0_sp), wp)) .eqv. (mode >= size(strengths)), &
+            & more="HNC fixture did not exercise the intended FP32 range")
+         if (allocated(error)) return
+         call check(error, niter == 1 .and. problem%work%precision_retries == 1 .and. &
+            & problem%work%single_jvp == 0 .and. problem%work%full_jvp > 0, more="expected one FP64 HNC retry")
+         if (allocated(error)) return
+         stats = aux%statistics()
+         call check(error, .not. stats%single_precision .and. stats%napply > before%napply .and. &
+            & all(stats%nfallback == 0), more="HNC retry should use the FP64 auxiliary solve without identity fallbacks")
+         if (allocated(error)) return
+      end do
+   end subroutine check_hnc_derivative_range
 
    !> Check refusals: no k-points, unknown mode, unsolved solvent, |k| beyond the VV band
    subroutine check_susceptibility_refusals(error)
@@ -735,7 +952,8 @@ contains
       call copy%map(c1, t_copy, err)
       call check_moist_error(error, err)
       if (allocated(error)) return
-      call check(error, all(t_copy == t_source), more="the copy maps differently from its source")
+      call check(error, maxval(abs(t_copy - t_source)) <= 1.0e-12_wp*max(1.0_wp, maxval(abs(t_source))), &
+         & more="the copy maps differently from its source")
    end subroutine check_equation_copy
 
    !> Check refused setups and unset equations

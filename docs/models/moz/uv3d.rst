@@ -49,10 +49,12 @@ return an unsupported-operation error when a response or gradient requests them.
   interpolates the exported susceptibility between the VV grid's k nodes
   (see :ref:`moz-3d-susceptibility-convergence`);
 * solves ``h_a(k) = sum_g c_g(k) P_ga(|k|)`` with the closure, through the grid's forward and
-  backward transforms; the first solve starts from a checkpoint when a store provides one
-  (:ref:`moz-checkpoints`), else from the selected cold guess, and subsequent fixed-geometry host
-  updates use the previous converged fields. The map is affine in ``c``, so Jacobian
-  products are exact;
+  backward transforms. The solver tries the retained solution, a checkpoint
+  (:ref:`moz-checkpoints`), an optional Cartesian guess, then the selected cold start.
+  For built-in closures, it caches two recent residuals at fixed potential
+  and checks the closure, including PSE order, and iterate before reuse.
+  Custom closures bypass the cache. The affine map gives
+  analytic Jacobian products with configurable :ref:`moz-3d-jvp`;
 * adds ``dG = (1/beta) sum_a rho_a int Phi(h_a, c_a) dV`` by the grid's quadrature, plus the
   pressure correction the ``correction`` setting selects (:ref:`moz-3d-pressure-corrections`) and the
   optional ``finite_size`` term (:ref:`moz-3d-finite-size`); the partial molar volume
@@ -72,10 +74,17 @@ stage, clearing nonlinear history and Krylov recycling. An infeasible guess star
 a failed warm attempt retries cold once. Each attempt has its own ``convergence.maxiter``
 budget, and reported iterations include both attempts. Only converged fields are reused in
 memory. Geometry updates and invalidation discard the problem and its previous guess.
-Setting ``convergence.reuse_initial_guess = false`` starts each changed-input solve cold
-while still retaining fixed-grid resources. A checkpoint store seeds every solve that reuses no
-field in memory, including these (:ref:`moz-checkpoints`). Identical-input calls continue to
-reuse the already converged solution.
+Setting ``convergence.reuse_initial_guess = false`` skips the previous field for
+changed inputs and retains fixed-grid resources. Checkpoint and auxiliary guesses
+remain available. Identical-input calls reuse the already converged solution.
+
+For HNC with the closure ramp enabled, a retained field after a potential
+change can produce very large exponential terms. If its dimensionless RMS
+residual exceeds one, the solver restarts the cold ramp. This safeguard also
+applies outside presets. It leaves supplied guesses and checkpoints alone.
+Set ``convergence.closure_ramp = false`` for direct continuation. Compare
+solutions at small steps before interpreting an HNC charge path. A cold
+restart can move between nonlinear solutions.
 
 ``convergence.cold_guess = "cs0"`` preserves the default cold start: set the short-range
 direct correlation ``c_s = 0`` and map it through OZ to initialize ``t_s``. The optional
@@ -154,11 +163,13 @@ accumulated before one shared solve of ``J^T lambda = dE/dt_s``. PC and PC+ use 
 and dependency graph as the energy and remain mutually exclusive.
 
 The response borrows the completed primal solver's Krylov workspace and returns
-it even if the adjoint fails. Energy, response and gradient passes therefore
-retain one large Krylov allocation. Solver settings, statistics and the frozen
-equation linearization remain separate. The next changed-input solve begins a
-fresh stage as described above. Exact products do not allocate the two fields
-used only by finite-difference products.
+it even if the adjoint fails. Energy, response and gradient passes share field
+buffers and restart capacity. An FP32 cycle releases any FP64 Krylov bases.
+The solver allocates those bases on demand for an FP64 solve or retry.
+Solver settings, statistics and the frozen equation linearization remain
+separate. The next changed-input solve begins a fresh stage as described above.
+Exact products do not allocate the two fields used only by finite-difference
+products.
 
 The equation transpose uses the grid engine's ``fft_k2r_adj`` and ``fft_r2k_adj``. It does not
 assume that a forward transform is the transpose of an inverse. Cartesian transforms account
@@ -232,6 +243,39 @@ response differentiates that same reported energy. Each term is linear in ``D`` 
 ``beta dE/dD`` (``P kappa_T`` for PC, ``(P - P_ideal) kappa_T`` for PC+) to ``dPhi/dc``
 before the single transposed solve. See :doc:`thermodynamics` for the dependency graph.
 
+EC-RISM feedback
+~~~~~~~~~~~~~~~~
+
+With an EC host potential, the default ``pc_plus_response = true`` includes a
+selected PC+ correction in the SCF energy, electronic response and nuclear
+gradient. To evaluate PC+ at the density obtained with raw RISM feedback,
+set the following top-level options.
+
+.. code-block:: toml
+
+   correction = "PC+"
+   pc_plus_response = false
+
+In this mode ``get_energy``, ``get_response`` and ``get_gradient`` all use the
+uncorrected pressure objective. Any independent finite-size term is retained.
+After convergence, retrieve the corrected scalar at the same density with
+``model%thermodynamics(thermo, error)`` and
+``thermo%corrected_energy("PC+", energy, error)``. Add only
+``thermo%pc_plus`` to an SCF total that already includes the solvent energy.
+Computing the scalar needs no additional adjoint solve.
+
+The gradient in this mode belongs to the SCF objective. A relaxed derivative
+of the post-SCF energy would also require the change in the electronic density
+with geometry. The model does not provide that derivative. Setting the flag
+to false requires both PC+ and an EC potential supplied by a host.
+
+For either choice, the raw and pressure contributions enter a single
+transpose equation. The analytic raw multiplier alone can leave a residual
+with the discrete real and reciprocal Coulomb tails. For a cold raw response
+without a real-space tail, the solver tries this multiplier and checks its
+unpreconditioned residual. An accurate guess needs no Krylov iterations.
+Otherwise the solver corrects the residual to the requested tolerance.
+
 .. _moz-3d-bulk-response:
 
 Bulk response transfer
@@ -286,6 +330,7 @@ Key                                     Default     Meaning
 ======================================  ==========  =======================================================
 ``closure``                             ``HNC``     HNC, KH or PSE2-4
 ``correction``                          ``none``    Pressure correction added: none, PC or PC+
+``pc_plus_response``                    true        Include selected PC+ in the EC-RISM SCF objective
 ``finite_size``                         ``none``    Leading charge correction: none or huenenberger
 ``susceptibility``                      ``oz``      OZ reconstruction, direct transform, or linear sampling
 ``convergence.tolerance``               1e-9        RMS residual of a converged solve
@@ -294,14 +339,149 @@ Key                                     Default     Meaning
 ``convergence.closure_ramp_rmse``       1e-5        RMS residual that starts the next closure
 ``convergence.reuse_initial_guess``     true        Previous converged fields at fixed geometry
 ``convergence.cold_guess``              ``cs0``     Cold start: map c_s = 0, or set t_s = 0 with ts0
+``convergence.aux_guess``               ``off``     Cartesian starting field (auto, on or off)
 ``solver.name``                         ``JFNK``    PICARD, DIIS, JFNK or HYBRID
 ``solver.jfnk.precond``                 ``none``    none or cartesian-aux (see Preconditioner)
-``solver.jfnk.precond_aux_n``           64          cartesian-aux: lattice cells per axis
+``solver.jfnk.jvp_tol``                 0           Early molecular product tolerance, 0 disables
+``solver.jfnk.inner_precision``         ``fp32``    Prefer FP32 or force FP64 for inner solves
+``solver.jfnk.aux_precision``           ``auto``    Lattice products (auto, single or double)
+``solver.jfnk.aux_verify``              false       Check lattice residuals in double precision
+``solver.jfnk.precond_aux_n``           64          Cells per axis for the guess and preconditioner
 ``solver.jfnk.precond_coarse_n``        32          precond_aux_n/2: coarse lattice; precond_aux_n: none
 ``solver.jfnk.precond_inner_max_iter``  2           Krylov steps of each lattice solve
 ``solver.jfnk.precond_inner_rtol``      0.1         Residual reduction ending a lattice solve
 ``solvent.*``                           (see VV)    Settings of the solvent's VV solve
 ======================================  ==========  =======================================================
+
+.. _moz-3d-aux-guess:
+
+Cartesian starting field
+------------------------
+
+A Cartesian **guess** solves a smaller nonlinear problem once and interpolates
+``t_s`` onto the target grid. A **preconditioner** acts inside the target Krylov
+iterations, including the adjoint. The two controls apply to both molecular and
+Cartesian targets. For example, to isolate the effect of the guess, use
+
+.. code-block:: toml
+
+   [convergence]
+   aux_guess = "on"
+
+   [solver]
+   name = "JFNK"
+
+   [solver.jfnk]
+   precond = "none"
+   precond_aux_n = 64
+
+For a controlled comparison, keep the solute, grid, bulk solvent, closure and
+tolerances fixed. Use fresh solves without a checkpoint or retained solution.
+
+=========================  =============  =====================
+Target solve               ``aux_guess``  ``precond``
+=========================  =============  =====================
+Cold JFNK                  ``"off"``      ``"none"``
+Cartesian guess only       ``"on"``       ``"none"``
+Preconditioning only       ``"off"``      ``"cartesian-aux"``
+Both                       ``"on"``       ``"cartesian-aux"``
+=========================  =============  =====================
+
+- ``auto`` uses the fine lattice of ``cartesian-aux`` when it has at
+  least 16 cells per axis for a molecular target or 48 for a Cartesian target.
+  With ``precond = "none"`` it skips the guess.
+- ``on`` also permits an independent guess and lifts the 16/48 size thresholds.
+  Nonzero ``precond_aux_n`` must be even and at least 4. The Fourier cap described below
+  still applies. On Cartesian targets the auxiliary box must have at most half
+  as many points as the target, in either enabled mode.
+- ``off`` (the default without a preset) skips the auxiliary solve. It leaves retained solutions, checkpoints
+  and target preconditioning unchanged.
+
+A host ESP sampled on the target grid prevents the auxiliary solve. For HNC,
+enable ``closure_ramp`` to use a guess. The auxiliary solve stops at PSE3 so
+the transition to HNC takes place on the target grid. With the ramp disabled
+HNC skips the guess. Other closures use their requested target.
+
+The guess uses JFNK for up to 40 iterations with RMS tolerance
+``max(1e-4, convergence.tolerance)``. At 64 or more cells per axis, analytic
+products with recycling disabled allow the guess solve to use its own
+single-level preconditioner. Its side is half the lattice side rounded down
+to an even number of cells (66 gives 32). This applies even when the target
+uses ``precond = "none"``. If setup or convergence fails, the target can
+still start cold. Compare total wall time including ``Auxiliary guess``.
+
+.. _moz-3d-jvp:
+
+Jacobian product accuracy
+-------------------------
+
+``solver.jfnk.use_exact_jvp = true`` selects analytic derivatives.
+``solver.jfnk.jvp_tol`` controls only the transform accuracy of early
+analytic products on a molecular type-1/2 grid. It must lie in ``[0, 1)``.
+The preset value ``1e-3`` allows a looser plan when it exceeds the grid's
+``nufft_tolerance``. Use ``0.0`` (the default without a preset) to disable
+the looser plan. Cartesian and type-3 transforms use their ordinary plans.
+
+At the requested closure, the first Newton step whose **input** RMS is at
+most ``max(5e-4, 1e4 * convergence.tolerance)`` disables the looser plan
+before its Krylov solve. The plan stays disabled for the rest of that
+attempt. Nonlinear residuals, line-search trials, convergence checks and
+geometry derivatives always use the grid tolerance. Transpose products
+never use the looser plan.
+A single full-rank FGMRES cycle can supply a slope for its active operator.
+With relaxed transforms this slope is approximate. If the extra slope
+product fails, the line search uses ``-||F||^2`` as its model slope.
+
+Mixed precision
+~~~~~~~~~~~~~~~
+
+``solver.jfnk.inner_precision = "fp32"`` is the default with or without a
+molecular preset. Both forward and adjoint FGMRES use single precision
+for the Krylov basis, analytic products and auxiliary solves when supported.
+Both require KH, PSE2, PSE3 or HNC, a packed type-1/2
+transform (at least two solvent sites and even mode counts on all three
+axes) and a single-precision ``cartesian-aux`` preconditioner. Without a
+preset the preconditioner defaults to ``none``.
+
+Set ``solver.jfnk.inner_precision = "fp64"`` to force double precision for
+both Krylov solves and both auxiliary lattices, even if ``aux_precision``
+requests single precision. The Newton and adjoint solutions, residual
+checks and final gradient assembly always use double precision.
+
+The forward cycle uses the looser plan only when the relative linear tolerance
+exceeds ten times ``jvp_tol``. Single-precision plan tolerances have a
+floor of about ``1.19e-7``. Setting ``jvp_tol = 0.0`` disables relaxation
+while retaining the selected precision. Requesting ``aux_precision = "double"``,
+``aux_verify = true``, ``eta0`` or ``eta_min`` below ``1e-3``, or
+``nufft_tolerance`` below ``1e-7`` selects double precision for both Krylov solves.
+
+If the forward cycle fails, the line search rejects the direction, or the squared
+residual decreases by less than 4%, the solver retries from the same
+Newton state. It then uses the ordinary double-precision main solver and
+the grid tolerance through the remaining closure stages. The auxiliary
+precision follows the user settings subject to a range check at each
+linearization. If the absolute closure derivative on the original grid
+or either lattice exceeds the fourth root of the largest finite FP32
+value (about 4.3 × 10⁹), both lattices use FP64. This leaves room for
+intermediate FFT values and nested lattice products. A later refresh
+can restore FP32 and its coarse stopping tolerance. FP32 Krylov norms
+accumulate squares in FP64.
+
+Transpose transfers multiply by quadrature weights in one direction and
+divide by them in the other. If a weight or its reciprocal exceeds the
+square root of the largest finite FP32 value (about 1.84 × 10¹⁹), the
+adjoint solve uses FP64 on both lattices. Uniform Cartesian 2:1 transfers
+skip this check because the weights cancel. If any component of an FP64
+lattice vector exceeds this limit in magnitude, its Jacobian product
+also uses FP64.
+
+The adjoint solver scales the residual before each FP32 correction and
+checks the unpreconditioned transpose residual in FP64 afterwards. Each
+FP32 cycle uses a relative tolerance of at least ``1e-5``. The requested
+adjoint tolerance still determines convergence. A failed or weak correction
+triggers an FP64 retry at the same iterate. If three FP32 corrections are
+insufficient, the remaining corrections use FP64. The solver always reserves
+the last allowed refinement for FP64.
 
 Preconditioner
 --------------
@@ -325,23 +505,50 @@ of the solve; the lattices only shape the Krylov directions.
 - ``precond_coarse_n = precond_aux_n/2`` adds a coarse lattice with half the cells of the fine
   one after the cap (D averaged over 2x2x2 cells, the same Jacobian there) whose correction
   preconditions the fine lattice solve; ``precond_coarse_n = precond_aux_n`` leaves it out, and
-  other values are refused. The default 32 fits the default ``precond_aux_n``, so another
-  ``precond_aux_n`` needs ``precond_coarse_n`` set too.
-- Each lattice solve is bounded GMRES started from the identity action, with at most
-  ``precond_inner_max_iter`` steps and the reduction ``precond_inner_rtol`` of its start
-  residual. A lattice solve is kept when its solution is finite and its recomputed residual does
-  not exceed the start residual (relative slack 1e-10); a rejected fine solve makes the action
-  the identity, a rejected coarse one drops the coarse correction. The action
-  on a Krylov vector v is v + P(z - R v) with z the lattice solution for R v, so components
-  that R does not see pass unchanged.
+  other positive values are refused. Without a preset the sizes are 64 and 32.
+- :ref:`rism-molecular-presets` set both sizes to zero for automatic selection.
+  For molecular KH, choose the smallest side among 64, 72, 80 and 96 for which
+  the longest Fourier period divided by that side is at most 1.15 bohr.
+  Use 96 if none qualify. Other closures use 64. A lone explicit coarse size
+  uses the default fine side of 64. An automatic coarse size uses half the
+  fine side for KH and a single level for other closures.
+- Each bounded GMRES solve starts from the identity action ``x = b``. It runs
+  at most ``precond_inner_max_iter`` steps and targets a residual reduction
+  of ``precond_inner_rtol``. In single precision at tolerances of at least ``1e-5``, the coarse level
+  uses ``max(precond_inner_rtol, 0.05)``. Otherwise both levels use the same
+  tolerance.
+- With ``inner_precision = "fp32"``, ``aux_precision = "auto"`` uses single-precision lattice products at inner
+  tolerances of at least ``1e-5`` and double precision below that. ``single``
+  and ``double`` force a choice on both levels. Outside the single-precision
+  cycles described above, the Krylov basis and reductions stay in double
+  precision.
+- With ``aux_verify = false`` a full backsolve uses the Arnoldi residual estimate. After a
+  rank reduction the solver recomputes the residual. With ``aux_verify = true``
+  every accepted nontrivial candidate also gets an independent double-precision
+  check of ``||b - A x||`` against ``||b - A b||`` on its own level. This costs
+  two extra products for a single-precision solve. A double-precision solve
+  reuses its initial residual and needs only one extra product. A non-finite result or an increase beyond relative slack
+  ``1e-10`` discards the correction. Rejection on the fine level gives the
+  identity action. Rejection on the coarse level skips the coarse correction.
+- The action on a Krylov vector v is v + P(z - R v), where z approximately
+  solves the fine lattice system for R v. On a uniform cubic Cartesian grid
+  with twice as many cells per axis as the fine lattice, separable trilinear
+  transfers implement the same action without storing the deposit stencil.
 - The inner solves make the action depend on v, so JFNK applies it on the right with flexible
   GMRES :cite:p:`saad1993fgmres`. It needs the jfnk or hybrid solver with ``jfnk.use_exact_jvp = true`` and is refused
-  with ``jfnk.recycle > 0``; response and gradient solves run without it. Grids with quadrature
+  with ``jfnk.recycle > 0``. Host response and nuclear gradient solves reuse the same auxiliary
+  hierarchy through its quadrature-weighted transpose action
+  ``v + W P (J_L^{-T} - I) R (W^{-1} v)`` with flexible GMRES. Grids with quadrature
   weights that are not positive are refused.
-- At verbosity 4 the solve reports its applications, lattice Krylov steps, lattice Jacobian
-  products and identity fallbacks. The full timing report gives one ``Preconditioner``
-  total in ``by category``, including setup, closure-derivative refreshes, grid transfers
-  and the fine and coarse solves. The tree retains inclusive times for each solver stage.
+- At verbosity 4, compare the actual residual maps and cache hits with the
+  solver's callback counts. Full and relaxed analytic products are counted
+  separately. When a single-precision cycle is used, the output also lists
+  ``Single precision products`` and ``Double precision retries``. The adjoint
+  reports its own Krylov steps and transpose products, including
+  ``FP32 transpose products`` and ``Adjoint FP64 retries`` when applicable.
+  The primal and adjoint each report their own preconditioner applications,
+  lattice steps, products (including verification) and identity fallbacks.
+  The timer tree includes a separate ``Auxiliary guess`` interval.
 
 .. code-block:: toml
 
@@ -349,8 +556,16 @@ of the solve; the lattices only shape the Krylov directions.
    precond = "cartesian-aux"
    precond_aux_n = 64
    precond_coarse_n = 32
-   precond_inner_max_iter = 2
-   precond_inner_rtol = 0.1
+   precond_inner_max_iter = 8
+   precond_inner_rtol = 0.005
+   inner_precision = "fp32"
+   aux_precision = "auto"
+   aux_verify = false
+   jvp_tol = 1e-3
+
+For an accuracy check set ``inner_precision = "fp64"``, ``aux_verify = true``
+and ``jvp_tol = 0.0``. Compare converged energies and gradients at the same
+grid and nonlinear tolerance before changing the grid itself.
 
 Grids
 -----

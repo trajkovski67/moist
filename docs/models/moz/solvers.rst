@@ -24,10 +24,13 @@ Solvers
 ``JFNK`` (default)
    Newton-Krylov :cite:p:`knoll2004jfnk` with restarted GMRES
    :cite:p:`saad1986gmres` and an Armijo line search; no Jacobian is assembled.
-   The 1D, 3D and VV models provide exact Jacobian-vector products
-   (``jfnk.use_exact_jvp = true``); ``false`` uses finite differences. For exact
-   Newton, use a tight fixed forcing term (``eta0 = eta_min = eta_max``) and
-   ``alpha_max = 1``. Aliases: ``NEWTON``, ``NEWTON-KRYLOV``.
+   The 1D, 3D and VV models provide analytic Jacobian-vector products
+   (``jfnk.use_exact_jvp = true``). The ``false`` setting uses finite differences.
+   For a tight Newton solve, use a small fixed forcing term
+   (``eta0 = eta_min = eta_max``) and ``alpha_max = 1``. On a molecular 3D grid
+   set ``jfnk.jvp_tol = 0.0`` to disable relaxed transforms and
+   ``jfnk.inner_precision = "fp64"`` for double-precision Krylov and auxiliary solves
+   (see :ref:`moz-3d-jvp`). Aliases: ``NEWTON``, ``NEWTON-KRYLOV``.
 
 ``HYBRID``
    MDIIS until the input residual RMS reaches ``hybrid.switch_rmse``, then JFNK
@@ -62,7 +65,7 @@ Key                                                 Default       Meaning
 ``jfnk.eta0``                                       0.5           Inner tolerance of the first two Newton updates
 ``jfnk.eta_min``, ``jfnk.eta_max``                  0.001, 0.1    Bounds of later inner tolerances
 ``jfnk.forcing_beta``, ``jfnk.forcing_power``       0.9, 2        Eisenstat-Walker ``beta*(rmse/rmse_prev)**power``
-``jfnk.use_exact_jvp``                              true          Exact Jacobian products; false: finite differences
+``jfnk.use_exact_jvp``                              true          Analytic products or finite differences (false)
 ``jfnk.fd_eps``                                     0             Finite-difference step; 0 selects it automatically
 ``jfnk.cgs2``                                       false         Two-pass classical Gram-Schmidt instead of MGS
 ``jfnk.recycle``                                    0             GCRO-DR recycled dimension; 0 disables it
@@ -118,9 +121,9 @@ left: the operator must be linear and fixed during each inner solve, and it is a
 the transpose system. A flexible one may change from one application to the next, e.g. when it
 runs inner iterations; JFNK then solves with flexible GMRES :cite:p:`saad1993fgmres`, which
 applies it on the right, keeps every preconditioned direction and measures the forcing term on
-the unpreconditioned residual, without recycling or deflation, and the transpose solve refuses
-it. The model key
-``solver.jfnk.precond`` selects it:
+the unpreconditioned residual. Recycling and deflation are disabled on this path.
+The 3D model also lends the auxiliary operator in transpose mode to the adjoint
+FGMRES solve. The available ``solver.jfnk.precond`` choices depend on the model.
 
 - 1D UV: ``none`` or ``spectral`` (radial small-k filter, default);
 - 1D VV: ``none``, ``spectral`` (default) or ``kspace`` (block inverse in k space);

@@ -41,6 +41,7 @@ contains
 
       feasible = .true.
       nflat = size(rhs_flat)
+      call self%workspace%ensure_basis(merge(self%team_size(), 1, nflat >= parallel_vector_size))
       !> Krylov dimension of one cycle; matches `jfnk_ensure_workspace`
       m = max(1, self%params%restart)
       kmax = self%recycle_dim()

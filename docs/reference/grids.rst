@@ -13,7 +13,7 @@ Radial grids provide quadrature along the radial coordinate.
 The quadrature rule defines nodes and weights on a reference interval; the mapping sets the radial range and point distribution.
 
 * ``radial/rule.f90``: abstract quadrature rule on ``[-1, 1]``; midpoint, Chebyshev (second kind), and Gauss-Legendre implementations.
-* ``radial/mapping.f90``: abstract mapping to radii; linear and HandyMod for finite intervals, Becke and Knowles for ``[0, infinity)``.
+* ``radial/mapping.f90``: abstract mapping to radii; linear, HandyMod, and smooth two-zone ``stretched`` for finite intervals, Becke and Knowles for ``[0, infinity)``.
 * ``radial/grid.f90``: a recipe combines a rule, mapping, node count, and optional radial cutoffs. The grid stores radii and ``dr`` weights; its volume integrators include :math:`4\pi r^2` for spherically symmetric functions.
 * ``radial/trafo.f90``: radial Fourier-Bessel transforms. Pairs built by ``new_uniform_radial_pair`` use DST-IV; pairs of recipe-built grids use general quadrature.
 
@@ -71,6 +71,9 @@ Changed settings require a new ``update`` call and ``destroy`` releases geometry
 
 ``grid%w(i)`` is the final volume integration weight at point ``i``, in bohr cubed.
 Integration, Fourier transforms, and model responses use this same array directly.
+The Cartesian forward FFT and its adjoint read the current weights on each call.
+You can change individual weights between calls without preparing the engine again.
+Destroy the engine before rebuilding the grid.
 
 Cartesian grids default to 128 points per axis and a spacing of 0.6 bohr, with weights ``dr**3``.
 The periodic box follows the nuclear centroid; every nucleus must remain at least ``margin`` (default 10 bohr) from its faces.
@@ -88,11 +91,30 @@ Transforms
 ``f_r(ngrid, nv)`` and ``f_k(npts_k, nv)`` with ``nv >= 1`` columns in both.
 Molecular engines require ``prepare(nv)`` before use, including after assignment.
 Copying a prepared engine with ``allocate(source=)`` or polymorphic assignment is unsupported.
+When ``nv >= 2`` on the type-1/2 route, real columns are paired into complex FINUFFT channels
+on the symmetric padded mode lattice ``(nkx+1, nky+1, nkz+1)`` and unpacked back to the
+unpadded reciprocal lattice (exact on all modes, including Nyquist planes, adjoints, and
+geometry pullbacks). Each molecular transform engine builds a single forward FINUFFT plan
+reused for exact Hermitian-adjoint backward transforms via ``finufft_execute_adjoint`` with
+persistent 64-byte aligned fine-grid scratch memory, and enables multi-threaded spreading and
+interpolation automatically whenever the planned batch width is smaller than the thread team
+size.
+
+For early 3D-RISM JFNK products, the type-1/2 backend builds a second plan
+on demand only when ``solver.jfnk.jvp_tol`` exceeds ``nufft_tolerance``.
+At the preset value ``1e-3`` or looser it uses upsampling 1.25. For tighter
+product tolerances FINUFFT chooses the factor automatically. A value of
+``0.0`` disables this plan. The solver switches back before the Krylov
+step at small residuals. Eligible forward and adjoint Krylov cycles
+create their own single-precision packed plans on first use
+(see :ref:`moz-3d-jvp`). Transpose products never use the looser
+tolerance. Residual checks and geometry pullbacks always use the
+double-precision primary plan.
 
 ``molecular_grid_set_kgrid`` sets the reciprocal grid explicitly; omitted ``buffer`` and ``nufft_tol`` retain their current values.
 Both molecular constructors accept ``nufft_upsampfac``: ``0.0`` (default) lets
 FINUFFT choose its internal FFT upsampling factor; a finite value greater than
-one fixes it for both transform directions and both NUFFT routes.
+one fixes it for the primary plan in both directions and both NUFFT routes.
 ``grid%get_nufft_upsampfac()`` returns the requested setting.
 
 Nuclear derivatives

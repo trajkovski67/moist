@@ -1,7 +1,7 @@
-// Modified for moist: double precision only, float instantiations removed ("moist patch"),
-// see PROVENANCE.md
+// Modified for moist: ducc0 partial FFTs share the OpenMP worker pool. See PROVENANCE.md.
 #ifdef FINUFFT_USE_DUCC0
 #include "ducc0/fft/fftnd_impl.h" // only needed for do_fft body; not in any header
+#include "ducc0_omp_pool.hpp"
 #endif
 
 // --- Inlined from (now-deleted) detail/fft.hpp ---
@@ -237,6 +237,7 @@ void Finufft_FFT_plan_deleter<T>::operator()(Finufft_FFT_plan<T> *p) const {
   delete p;
 }
 template struct Finufft_FFT_plan_deleter<double>;
+template struct Finufft_FFT_plan_deleter<float>;
 
 // --- FINUFFT_FFT_DEFAULT ---
 #ifdef FINUFFT_USE_DUCC0
@@ -248,6 +249,7 @@ extern "C" const int FINUFFT_FFT_DEFAULT = FFTW_ESTIMATE;
 // --- FINUFFT_PLAN_T destructor (needs complete Finufft_FFT_plan type) ---
 template<typename TF> FINUFFT_PLAN_T<TF>::~FINUFFT_PLAN_T() {}
 template FINUFFT_PLAN_T<double>::~FINUFFT_PLAN_T();
+template FINUFFT_PLAN_T<float>::~FINUFFT_PLAN_T();
 
 // --- gridsize_for_fft ---
 template<typename TF>
@@ -260,6 +262,7 @@ std::vector<int> FINUFFT_PLAN_T<TF>::gridsize_for_fft() const
   return {(int)m.nfdim[2], (int)m.nfdim[1], (int)m.nfdim[0]};
 }
 template std::vector<int> FINUFFT_PLAN_T<double>::gridsize_for_fft() const;
+template std::vector<int> FINUFFT_PLAN_T<float>::gridsize_for_fft() const;
 
 // --- do_fft ---
 template<typename TF>
@@ -292,8 +295,11 @@ void FINUFFT_PLAN_T<TF>::do_fft(TC *fwBatch, int ntrans_actual [[maybe_unused]],
   bool forward   = (fftSign < 0) != adjoint;
   bool spreading = (type == 1) != adjoint;
   ducc0::vfmav<std::complex<TF>> data(fwBatch, arrdims);
+  // moist patch: execute partial ducc0::c2c passes inside one OpenMP-backed
+  // thread pool so callers with OMP_PROC_BIND=close do not pin ducc0 workers.
+  moist_fft::with_omp_ducc0_pool(nthreads, [&](std::size_t nt) {
 #ifdef FINUFFT_NO_DUCC0_TWEAKS
-  ducc0::c2c(data, data, axes, forward, TF(1), nthreads);
+  ducc0::c2c(data, data, axes, forward, TF(1), nt);
 #else
   /* When spreading, only the low-frequency parts of the output fine grid are
      going to be used, and when interpolating, the high frequency parts of the
@@ -304,10 +310,10 @@ void FINUFFT_PLAN_T<TF>::do_fft(TC *fwBatch, int ntrans_actual [[maybe_unused]],
      of all 1D FFTs, and for the last remaining axis the factor is
      1/oversampling_factor^2. */
   if (dim == 1)        // 1D: no chance for FFT shortcuts
-    ducc0::c2c(data, data, axes, forward, TF(1), nthreads);
+    ducc0::c2c(data, data, axes, forward, TF(1), nt);
   else if (dim == 2) { // 2D: do partial FFTs
     if (mstu[0] < 2)   // something is weird, do standard FFT
-      ducc0::c2c(data, data, axes, forward, TF(1), nthreads);
+      ducc0::c2c(data, data, axes, forward, TF(1), nt);
     else {
       size_t y_lo = size_t((mstu[0] + 1) / 2);
       size_t y_hi = size_t(ns[1] - mstu[0] / 2);
@@ -317,17 +323,17 @@ void FINUFFT_PLAN_T<TF>::do_fft(TC *fwBatch, int ntrans_actual [[maybe_unused]],
       auto sub2 = ducc0::subarray(data, {{}, {}, {y_hi, ducc0::MAXIDX}});
       if (spreading) // spreading, not all parts of the output array are needed
         // do axis 2 in full
-        ducc0::c2c(data, data, {2}, forward, TF(1), nthreads);
+        ducc0::c2c(data, data, {2}, forward, TF(1), nt);
       // do only parts of axis 1
-      ducc0::c2c(sub1, sub1, {1}, forward, TF(1), nthreads);
-      ducc0::c2c(sub2, sub2, {1}, forward, TF(1), nthreads);
+      ducc0::c2c(sub1, sub1, {1}, forward, TF(1), nt);
+      ducc0::c2c(sub2, sub2, {1}, forward, TF(1), nt);
       if (!spreading) // interpolation, parts of the input array are zero
         // do axis 2 in full
-        ducc0::c2c(data, data, {2}, forward, TF(1), nthreads);
+        ducc0::c2c(data, data, {2}, forward, TF(1), nt);
     }
   } else {                              // 3D
     if ((mstu[0] < 2) || (mstu[1] < 2)) // something is weird, do standard FFT
-      ducc0::c2c(data, data, axes, forward, TF(1), nthreads);
+      ducc0::c2c(data, data, axes, forward, TF(1), nt);
     else {
       size_t z_lo = size_t((mstu[0] + 1) / 2);
       size_t z_hi = size_t(ns[2] - mstu[0] / 2);
@@ -341,26 +347,27 @@ void FINUFFT_PLAN_T<TF>::do_fft(TC *fwBatch, int ntrans_actual [[maybe_unused]],
       auto sub6   = ducc0::subarray(sub2, {{}, {}, {y_hi, ducc0::MAXIDX}, {}});
       if (spreading) { // spreading, not all parts of the output array are needed
         // do axis 3 in full
-        ducc0::c2c(data, data, {3}, forward, TF(1), nthreads);
+        ducc0::c2c(data, data, {3}, forward, TF(1), nt);
         // do only parts of axis 2
-        ducc0::c2c(sub1, sub1, {2}, forward, TF(1), nthreads);
-        ducc0::c2c(sub2, sub2, {2}, forward, TF(1), nthreads);
+        ducc0::c2c(sub1, sub1, {2}, forward, TF(1), nt);
+        ducc0::c2c(sub2, sub2, {2}, forward, TF(1), nt);
       }
       // do even smaller parts of axis 1
-      ducc0::c2c(sub3, sub3, {1}, forward, TF(1), nthreads);
-      ducc0::c2c(sub4, sub4, {1}, forward, TF(1), nthreads);
-      ducc0::c2c(sub5, sub5, {1}, forward, TF(1), nthreads);
-      ducc0::c2c(sub6, sub6, {1}, forward, TF(1), nthreads);
+      ducc0::c2c(sub3, sub3, {1}, forward, TF(1), nt);
+      ducc0::c2c(sub4, sub4, {1}, forward, TF(1), nt);
+      ducc0::c2c(sub5, sub5, {1}, forward, TF(1), nt);
+      ducc0::c2c(sub6, sub6, {1}, forward, TF(1), nt);
       if (!spreading) { // interpolation, parts of the input array are zero
         // do only parts of axis 2
-        ducc0::c2c(sub1, sub1, {2}, forward, TF(1), nthreads);
-        ducc0::c2c(sub2, sub2, {2}, forward, TF(1), nthreads);
+        ducc0::c2c(sub1, sub1, {2}, forward, TF(1), nt);
+        ducc0::c2c(sub2, sub2, {2}, forward, TF(1), nt);
         // do axis 3 in full
-        ducc0::c2c(data, data, {3}, forward, TF(1), nthreads);
+        ducc0::c2c(data, data, {3}, forward, TF(1), nt);
       }
     }
   }
 #endif
+  });
 #else // FFTW path: ntrans_actual ignored (plan already sized to batchSize)
   if (adjoint)
     m.fftPlan->execute_adjoint(fwBatch);
@@ -369,6 +376,7 @@ void FINUFFT_PLAN_T<TF>::do_fft(TC *fwBatch, int ntrans_actual [[maybe_unused]],
 #endif
 }
 template void FINUFFT_PLAN_T<double>::do_fft(std::complex<double> *, int, bool) const;
+template void FINUFFT_PLAN_T<float>::do_fft(std::complex<float> *, int, bool) const;
 
 // --- create_fft_plan ---
 // Allocates the fftPlan unique_ptr; needs complete Finufft_FFT_plan type.
@@ -378,6 +386,7 @@ template<typename TF> void FINUFFT_PLAN_T<TF>::create_fft_plan() {
                                            opts.fftw_lock_data));
 }
 template void FINUFFT_PLAN_T<double>::create_fft_plan();
+template void FINUFFT_PLAN_T<float>::create_fft_plan();
 
 // --- init_grid_kerFT_FFT ---
 // Helper to initialize spreader, phiHat (Fourier series), and FFT plan.
@@ -462,6 +471,7 @@ template<typename TF> void FINUFFT_PLAN_T<TF>::init_grid_kerFT_FFT() {
   }
 }
 template void FINUFFT_PLAN_T<double>::init_grid_kerFT_FFT();
+template void FINUFFT_PLAN_T<float>::init_grid_kerFT_FFT();
 
 // --- fftw global cleanup utilities ---
 void finufft_fft_forget_wisdom() {

@@ -8,7 +8,7 @@
 !> - Energy: 3D UV solve on the grid with the solvent response at its k-points; the
 !>   tables come from `potential%compute(grid, ..., solvent=..., coupling=...)`
 !> - Partial molar volume and PC/PC+ terms of every energy; the `correction`
-!>   setting selects the term added to the energy
+!>   setting selects the term added to the energy, except for post-SCF PC+
 !> - Optional leading net-charge finite-size quantity; fixed charge, bulk and lattice
 !> - Tables equal to those of the kept solution at this structure reuse it;
 !>   changed host answers keep solver storage/plans and can reuse the converged fields
@@ -25,7 +25,7 @@ module moist_model_moz_3d_type
    use mctc_io, only: structure_type
    use mctc_io_convert, only: autokcal, autoaa
    use mctc_io_utils, only: to_lower
-   use moist_context, only: moist_context_type
+   use moist_context, only: moist_context_type, new_context
    use moist_output_citations, only: citation
    use moist_utils_timer, only: cat_setup, cat_solve, cat_energy, cat_properties, cat_gradient
    use moist_utils_prettyprint, only: prettyprinter, new_prettyprinter
@@ -37,14 +37,16 @@ module moist_model_moz_3d_type
    use moist_channels_coupling, only: coupling_type, coupling_begin_registration, moist_phase_energy, &
       & moist_phase_response, moist_phase_gradient, coupling_snapshot, coupling_check_mandatory
    use moist_channels_response, only: response_type, response_clear
-   use moist_model_moz_potential, only: moz_potential_type
+   use moist_model_moz_potential, only: moz_potential_type, potential_sites_type
    use moist_model_moz_solvent_vv, only: solvent_vv_type, solvent_vv_thermodynamics_type
    use moist_model_moz_thermodynamics, only: model_moz_3d_thermodynamics_type, new_moz_3d_thermodynamics, &
       & thermo_list_type, accumulate_solvation_adjoint, huenenberger_correction_type, new_huenenberger_correction
    use moist_model_moz_3d_parameters, only: model_moz_3d_parameters_type
    use moist_model_moz_3d_susceptibility, only: uv3d_susceptibility_type, new_uv3d_susceptibility
-   use moist_model_moz_3d_preconditioner, only: uv3d_aux_preconditioner_type
-   use moist_model_moz_3d_driver, only: uv3d_problem_type, new_uv3d_problem, new_uv3d_preconditioner
+   use moist_model_moz_3d_preconditioner, only: uv3d_aux_preconditioner_type, uv3d_aux_statistics_type, auxiliary_guess_fits
+   use moist_model_moz_solver, only: moist_model_moz_solver_statistics_type
+   use moist_model_moz_3d_driver, only: uv3d_problem_type, new_uv3d_problem, new_uv3d_preconditioner, &
+      & auxiliary_size
    use moist_model_moz_checkpoint, only: moz_checkpoint_type, checkpoint_kind_uv3d
    implicit none(type, external)
    private
@@ -228,6 +230,10 @@ contains
          call fatal_error(error, "Construct the 3D MOZ model before update")
          return
       end if
+      if (.not. self%params%pc_plus_response .and. .not. self%potential%has_ec()) then
+         call fatal_error(error, "pc_plus_response = false requires an EC host potential")
+         return
+      end if
       call self%grid%update(mol, error)
       if (allocated(error)) return
       if (allocated(self%grid%xi0)) then
@@ -247,6 +253,13 @@ contains
       call self%potential%update(mol, self%grid, error)
       if (.not. allocated(error)) call self%potential%check_total_charge(error)
       if (allocated(error)) return
+      ! Report sensitivity once per model, including during numerical differentiation.
+      if (.not. allocated(self%mol%xyz) .and. self%grid%kind_name() == "molecular") then
+         if (abs(mol%charge) > 1.0e-6_wp) call self%ctx%message( &
+            & "Charged solute. Check molecular cutoff and orientation sensitivity before comparing absolute energies.")
+         if (to_lower(adjustl(self%params%closure)) == "hnc") call self%ctx%message( &
+            & "HNC can have multiple solutions. Check sensitivity to the starting field and preconditioner.")
+      end if
       self%mol = mol
       call self%ctx%cite(citation%rism3d)
       if (self%potential%ng_split()) call self%ctx%cite(citation%ng)
@@ -339,8 +352,7 @@ contains
    !> Add the solvation free energy of the 3D UV solve
    !>
    !> - UV solution for the tables of the coupling (solve_uv)
-   !> - Adds (1/beta) sum_a rho_a int Phi(h_a, c_a) dV in Hartree plus the term the
-   !>   `correction` setting selects
+   !> - Adds the SCF objective. Post-SCF PC+ is available via thermodynamics.
    !>
    !> @param[in,out] self      updated model
    !> @param[in,out] coupling  coupling staged for the energy, with every mandatory answer
@@ -489,7 +501,7 @@ contains
       complex(wp), allocatable :: uk_lr(:, :)
       type(prettyprinter) :: pp
       character(len=96) :: buf
-      character(len=:), allocatable :: correction_label
+      character(len=:), allocatable :: correction_label, guess_closure
       real(wp) :: rmse, free_energy, moment, reported_energy, tail_charge, tail_alpha
       integer :: nv, niter
       logical :: converged, reuse_guess
@@ -554,11 +566,21 @@ contains
          end if
          if (.not. reuse_guess) call self%checkpoint%load_guess(self%ctx, self%problem%beta, ur_lr, 4, guess, matched)
       end if
+      if (.not. reuse_guess .and. .not. allocated(guess) .and. self%params%aux_guess /= "off" .and. &
+         & (allocated(self%aux) .or. self%params%aux_guess == "on")) then
+         call auxiliary_warm_start(self, coupling, guess, guess_closure)
+      end if
       call self%ctx%timer%stop("Setup")
       ! An unallocated preconditioner is an absent argument
-      call self%problem%solve(self%params%tolerance, self%params%maxiter, converged, rmse, niter, error, &
-         & reuse_initial_guess=reuse_guess, guess=guess, matched=matched, checkpoint=self%checkpoint, &
-         & precond=self%aux)
+      if (allocated(guess_closure)) then
+         call self%problem%solve(self%params%tolerance, self%params%maxiter, converged, rmse, niter, error, &
+            & reuse_initial_guess=reuse_guess, guess=guess, matched=matched, checkpoint=self%checkpoint, &
+            & precond=self%aux, guess_closure=guess_closure)
+      else
+         call self%problem%solve(self%params%tolerance, self%params%maxiter, converged, rmse, niter, error, &
+            & reuse_initial_guess=reuse_guess, guess=guess, matched=matched, checkpoint=self%checkpoint, &
+            & precond=self%aux)
+      end if
       if (allocated(error)) return
       write (buf, "(i0,' iterations, RMS residual ',es9.2)") niter, rmse
       if (.not. converged) then
@@ -574,13 +596,17 @@ contains
       if (allocated(error)) return
       call self%solvent%thermodynamics(bulk, error)
       if (allocated(error)) return
+      ! Select the SCF objective once for the energy and both reverse passes.
+      ! All corrections remain available through thermo%corrected_energy.
+      correction_label = trim(self%params%correction)
+      if (.not. self%params%pc_plus_response) correction_label = "none"
       ! Branch instead of passing an unallocated actual: ifx treats it as present for a class dummy
       if (allocated(self%finite_size)) then
          call new_moz_3d_thermodynamics(thermo, free_energy, moment, bulk, self%problem%beta, error, &
-            & items=self%thermo_items, correction=self%params%correction, finite_size=self%finite_size)
+            & items=self%thermo_items, correction=correction_label, finite_size=self%finite_size)
       else
          call new_moz_3d_thermodynamics(thermo, free_energy, moment, bulk, self%problem%beta, error, &
-            & items=self%thermo_items, correction=self%params%correction)
+            & items=self%thermo_items, correction=correction_label)
       end if
       if (allocated(error)) return
       call self%thermo_items%energy(reported_energy, error)
@@ -607,7 +633,6 @@ contains
          if (allocated(self%finite_size)) then
             call pp%kv("huenenberger correction", thermo%finite_size*autokcal, "kcal/mol")
          end if
-         correction_label = trim(self%params%correction)
          if (allocated(self%finite_size)) then
             if (to_lower(correction_label) == "none") then
                correction_label = trim(self%params%finite_size)
@@ -615,7 +640,12 @@ contains
                correction_label = correction_label//", "//trim(self%params%finite_size)
             end if
          end if
-         call pp%kv("Reported free energy", reported_energy*autokcal, "kcal/mol ("//correction_label//")")
+         if (self%params%pc_plus_response) then
+            call pp%kv("Reported free energy", reported_energy*autokcal, "kcal/mol ("//correction_label//")")
+         else
+            call pp%kv("SCF free energy", reported_energy*autokcal, "kcal/mol ("//correction_label//")")
+            call pp%kv("Post-SCF PC+ at current density", (reported_energy + thermo%pc_plus)*autokcal, "kcal/mol")
+         end if
          call pp%pop()
          call pp%blank()
       end if
@@ -639,6 +669,145 @@ contains
       allocate (self%aux)
       call new_uv3d_preconditioner(self%aux, self%grid, self%solvent, self%params, self%problem%beta, self%ctx, error)
    end subroutine setup_preconditioner
+
+   !> Optional nonlinear Cartesian start. A previously built preconditioner
+   !> supplies the same lattice as a standalone guess, without a second deposit.
+   !> A failed guess is never passed to the target solve.
+   subroutine auxiliary_warm_start(self, coupling, guess, guess_closure)
+      class(model_moz_3d_type), intent(inout), target :: self
+      class(coupling_type), intent(inout), target :: coupling
+      real(wp), allocatable, intent(out) :: guess(:, :)
+      character(len=:), allocatable, intent(out) :: guess_closure
+      type(uv3d_aux_preconditioner_type), target :: standalone
+      type(uv3d_aux_preconditioner_type), pointer :: lattice
+      type(potential_sites_type) :: site_u
+      type(error_type), allocatable :: aux_err
+      integer :: aux_n, nt
+      logical :: target_hnc, automatic, molecular
+      character(len=128) :: buf
+
+      target_hnc = to_lower(trim(adjustl(self%params%closure))) == "hnc"
+      if (target_hnc .and. .not. self%params%closure_ramp) then
+         call self%ctx%message("Skipping auxiliary guess for HNC without a closure ramp", 4)
+         return
+      end if
+      automatic = self%params%aux_guess == "auto"
+      molecular = trim(adjustl(self%grid%kind_name())) == "molecular"
+      if (allocated(self%aux)) then
+         lattice => self%aux
+         aux_n = lattice%lattice_size(1)
+         if (automatic .and. (aux_n < 16 .or. (.not. molecular .and. aux_n < 48))) return
+      end if
+      call self%potential%sites(site_u, aux_err, coupling=coupling)
+      if (allocated(aux_err)) then
+         call self%ctx%message("Skipping auxiliary guess. "//aux_err%message, 4)
+         return
+      end if
+      if (site_u%has_field) then
+         call self%ctx%message("Skipping auxiliary guess for a grid-bound host field", 4)
+         return
+      end if
+
+      call self%ctx%timer%start("Auxiliary guess", category=cat_setup)
+      nt = self%ctx%get_num_threads()
+      if (.not. allocated(self%aux)) then
+         lattice => standalone
+         call lattice%setup_guess(self%grid, self%solvent, self%params%susceptibility, &
+            & auxiliary_size(self%params, self%grid), nt, aux_err)
+         aux_n = lattice%lattice_size(1)
+      else
+         ! The preconditioner keeps its lattice even when the guess would be too large.
+         if (.not. auxiliary_guess_fits(self%grid, aux_n)) aux_n = 0
+      end if
+      if (.not. allocated(aux_err)) then
+         if (aux_n > 0) then
+            call solve_auxiliary()
+         else
+            call self%ctx%message("Skipping auxiliary guess. Cartesian lattice is too large for this grid", 4)
+         end if
+      end if
+      call self%ctx%timer%stop("Auxiliary guess")
+      if (allocated(aux_err)) call self%ctx%message("Auxiliary guess failed. "//aux_err%message, 4)
+      write (buf, "(a,es10.3,a)") "Auxiliary guess time ", self%ctx%timer%last(), " s"
+      call self%ctx%message(trim(buf), 4)
+
+   contains
+
+      subroutine solve_auxiliary()
+         type(moist_math_grid_3d_cartesian_type) :: aux_grid
+         type(uv3d_susceptibility_type) :: aux_response
+         type(model_moz_3d_parameters_type) :: aux_params
+         type(moist_context_type), target :: aux_ctx
+         type(uv3d_problem_type) :: aux_problem
+         type(uv3d_aux_preconditioner_type), allocatable :: inner
+         type(uv3d_aux_statistics_type) :: inner_work
+         type(moist_model_moz_solver_statistics_type) :: solver_work
+         real(wp), allocatable :: sr(:, :), lr(:, :)
+         complex(wp), allocatable :: uk(:, :)
+         real(wp) :: rmse
+         integer :: nv, niter
+         logical :: converged
+
+         call lattice%get_fine_grid(aux_grid)
+         call lattice%get_fine_response(aux_response)
+         call self%potential%compute(aux_grid, sr, lr, uk, aux_err, solvent=self%solvent%potential, coupling=coupling)
+         if (allocated(aux_err)) return
+         nv = self%solvent%nsite()
+         aux_params = self%params
+         if (target_hnc) aux_params%closure = "PSE3"
+         aux_params%precond = "none"
+         if (.not. aux_params%solver%runs("jfnk")) call aux_params%solver%init_defaults()
+         aux_params%solver%name = "JFNK"
+         aux_params%tolerance = max(1.0e-4_wp, self%params%tolerance)
+         aux_params%closure_ramp_rmse = max(1.0e-4_wp, self%params%closure_ramp_rmse)
+         aux_params%maxiter = 40
+         aux_params%reuse_initial_guess = .false.
+         call new_context(aux_ctx, nthreads=nt, verbosity=0)
+         ! This smaller preconditioner belongs only to the guess solve. Round
+         ! down to an even side also for sizes such as 66 and 70.
+         if (aux_n >= 64 .and. aux_params%solver%jfnk%use_exact_jvp .and. aux_params%solver%jfnk%recycle == 0) then
+            aux_params%precond = "cartesian-aux"
+            aux_params%precond_aux_n = 2*(aux_n/4)
+            aux_params%precond_coarse_n = aux_params%precond_aux_n
+            aux_params%precond_inner_max_iter = 6
+            aux_params%precond_inner_rtol = 0.05_wp
+            allocate (inner)
+            call new_uv3d_preconditioner(inner, aux_grid, self%solvent, aux_params, self%solvent%beta(), aux_ctx, aux_err)
+            if (allocated(aux_err)) then
+               call self%ctx%message("Auxiliary guess continuing without its preconditioner. "//aux_err%message, 4)
+               deallocate (aux_err, inner)
+               aux_params%precond = "none"
+            end if
+         end if
+         call new_uv3d_problem(aux_problem, aux_ctx, aux_grid, aux_response, sr, lr, uk, &
+            & spread(self%solvent%density(), 1, nv), self%solvent%beta(), aux_params, aux_err)
+         if (.not. allocated(aux_err)) then
+            call aux_problem%solve(aux_params%tolerance, aux_params%maxiter, converged, rmse, niter, aux_err, precond=inner)
+            write (buf, "(a,i0,a,a,a,i0,a,es10.3)") "Auxiliary guess ", aux_n, "^3 ", trim(aux_params%closure), &
+               & ", iterations ", niter, ", RMS ", rmse
+            call self%ctx%message(trim(buf), 4)
+            solver_work = aux_problem%solver%get_statistics()
+            write (buf, "(4(a,i0))") "Auxiliary residual maps ", aux_problem%work%maps, ", cache hits ", &
+               & aux_problem%work%cache_hits, ", Krylov steps ", solver_work%nkrylov, &
+               & ", analytic products ", aux_problem%work%full_jvp
+            call self%ctx%message(trim(buf), 4)
+            if (allocated(inner)) then
+               inner_work = inner%statistics()
+               write (buf, "(4(a,i0))") "Guess lattice side ", aux_params%precond_aux_n, ", applies ", &
+                  & inner_work%napply, ", products ", sum(inner_work%nproduct), ", fallbacks ", sum(inner_work%nfallback)
+               call self%ctx%message(trim(buf), 4)
+            end if
+            if (.not. allocated(aux_err) .and. converged) then
+               allocate (guess(self%grid%ngrid, nv))
+               call lattice%interpolate_field(aux_problem%tr, guess)
+               if (target_hnc) guess_closure = "PSE3"
+            else if (.not. allocated(aux_err)) then
+               call self%ctx%message("Auxiliary guess did not converge. Using the cold start", 4)
+            end if
+         end if
+         call aux_ctx%delete()
+      end subroutine solve_auxiliary
+   end subroutine auxiliary_warm_start
 
    !> Drop the problem and the preconditioner built with it
    !>
@@ -802,7 +971,7 @@ contains
          call accumulate_solvation_adjoint(self%thermo_items, energy_seed, shift, error)
          if (allocated(error)) exit phases
          call self%problem%response(shift, self%params%tolerance, w_sr, w_lr, w_k, self%lambda, error, &
-            & free_energy_weight=energy_seed)
+            & free_energy_weight=energy_seed, precond=self%aux)
          if (allocated(error)) exit phases
          call self%ctx%timer%stop("Adjoint solve")
          call self%ctx%timer%start("Contraction")
@@ -857,7 +1026,7 @@ contains
          if (allocated(error)) exit phases
          call acc%init(self%grid%ngrid)
          call self%problem%response(shift, self%params%tolerance, w_sr, w_lr, w_k, self%lambda, error, &
-            & free_energy_weight=energy_seed, grid_adjoint=acc)
+            & free_energy_weight=energy_seed, grid_adjoint=acc, precond=self%aux)
          if (allocated(error)) exit phases
          call self%ctx%timer%stop("Adjoint solve")
          call self%ctx%timer%start("Contraction")

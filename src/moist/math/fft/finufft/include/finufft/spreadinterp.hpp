@@ -353,7 +353,13 @@ int FINUFFT_PLAN_T<TF>::spreadSorted(TF *FINUFFT_RESTRICT data_uniform,
     printf("\tspread %dD (M=%lld; N1=%lld,N2=%lld,N3=%lld), nthr=%d\n", ndims,
            (long long)M, (long long)N1, (long long)N2, (long long)N3, nthr);
   timer.start();
-  std::fill(data_uniform, data_uniform + 2 * N, 0.0); // zero the output array
+  {
+    const BIGINT n2 = BIGINT(2) * BIGINT(N);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(nthr) if (nthr > 1 && N > 65536)
+#endif
+    for (BIGINT i = 0; i < n2; ++i) data_uniform[i] = TF(0); // zero the output array
+  }
   if (m.spopts.debug) printf("\tzero output array\t%.3g s\n", timer.elapsedsec());
   if (M == 0) // no NU pts, we're done
     return 0;

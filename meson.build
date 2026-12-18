@@ -52,7 +52,8 @@ moist_lib = library(
   sources: srcs,
   version: lib_version,
   dependencies: lib_deps,
-  include_directories: inc_dirs,
+  # Generated Fortran sources also read the modules of the data library.
+  include_directories: inc_dirs + [data_lib.private_dir_include()],
   objects: data_lib.extract_all_objects(recursive: false),
   link_args: moist_link_args,
   install: install,

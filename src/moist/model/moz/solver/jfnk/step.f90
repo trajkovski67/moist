@@ -26,8 +26,11 @@ contains
       real(wp) :: phi_best
       logical :: expand_feasible
       logical :: gmres_feasible
+      integer :: attempt_iters
       !> Whether the lent preconditioner is flexible (right-applied by FGMRES)
-      logical :: flexible
+      logical :: flexible, has_model_slope, single
+      !> Retry in working precision if an FP32 direction barely reduces the merit.
+      real(wp), parameter :: max_single_ratio = 0.96_wp
       type(error_type), allocatable :: gmres_error
 
       feasible = .false.
@@ -35,7 +38,7 @@ contains
       if (allocated(error)) return
       self%gmres_iters_last = 0
       self%jvp_ready = .false.
-      call self%ensure_workspace(gamma)
+      call self%ensure_workspace(gamma, defer_basis=.true.)
       npts = size(gamma, 1)
       npair = size(gamma, 2)
       nflat = npts*npair
@@ -57,7 +60,9 @@ contains
       if (allocated(error)) feasible = .false.
       if (.not. feasible) return
 
-      rmse = sqrt(field_square_sum(self%workspace%ws_f_curr, self%team_size())/real(nflat, wp))
+      phi0 = field_square_sum(self%workspace%ws_f_curr, self%team_size())
+      rmse = sqrt(phi0/real(nflat, wp))
+      phi0 = 0.5_wp*phi0
       if (.not. ieee_is_finite(rmse)) then
          feasible = .false.
          call fatal_error(error, "Solver residual norm must be finite")
@@ -73,6 +78,7 @@ contains
       ! Linearize at gamma for exact Jacobian-vector products
       self%jvp_ready = .false.
       if (self%params%use_exact_jvp) then
+         call residual_fn%prepare_step(rmse)
          call self%ctx%timer%start("Linearization")
          if (residual_fn%has_jvp()) call residual_fn%linearize(gamma, self%jvp_ready, gmres_error)
          call self%ctx%timer%stop("Linearization")
@@ -121,102 +127,133 @@ contains
       end do
       !$omp end parallel do
 
-      call self%ctx%timer%start("Krylov solve")
-      if (self%precond_valid_state .and. flexible) then
-         call self%flexible_solve(residual_fn, gamma, self%workspace%ws_f_curr, &
-                                  self%workspace%ws_rhs_flat, self%workspace%ws_delta_flat, &
-                                  self%eta_current, gmres_feasible, gmres_error, &
-                                  gmres_iters=self%gmres_iters_last)
-      else
-         call self%linear_solve(residual_fn, gamma, self%workspace%ws_f_curr, &
-                                self%workspace%ws_rhs_flat, self%workspace%ws_delta_flat, &
-                                self%eta_current, self%precond_valid_state, &
-                                gmres_feasible, gmres_error, &
-                                gmres_iters=self%gmres_iters_last)
-      end if
-      call self%ctx%timer%stop("Krylov solve")
-      self%gmres_iters_total = self%gmres_iters_total + self%gmres_iters_last
-      self%nkrylov_total = self%nkrylov_total + self%gmres_iters_last
-      if (allocated(gmres_error)) gmres_feasible = .false.
-      if (.not. gmres_feasible) then
-         feasible = .false.
-         if (allocated(gmres_error)) call move_alloc(gmres_error, error)
-         return
-      end if
-
-      call unpack_vector(self%workspace%ws_delta_flat, self%workspace%ws_delta, self%team_size())
-
-      ! Compute true directional derivative for Armijo condition via one extra JVP
-      ! An unusable product falls back to slope = -1, and a
-      ! direction that is not a descent direction is replaced by the residual,
-      ! searched with slope -||F||^2 before the Picard fallback below
-      call self%apply_jacobian(residual_fn, gamma, self%workspace%ws_f_curr, self%workspace%ws_delta_flat, &
-                               self%workspace%ws_w, gmres_feasible, gmres_error)
-      if (allocated(gmres_error)) then
-         gmres_feasible = .false.
-         deallocate (gmres_error)
-      end if
-      slope = -1.0_wp
-      if (gmres_feasible) slope = -blocked_dot(self%workspace%ws_rhs_flat, self%workspace%ws_w, self%team_size())
-      if (.not. ieee_is_finite(slope)) slope = -1.0_wp
-      if (slope >= 0.0_wp) then
-         call copy_vector(self%workspace%ws_rhs_flat, self%workspace%ws_delta_flat, self%team_size())
-         call unpack_vector(self%workspace%ws_delta_flat, self%workspace%ws_delta, self%team_size())
-         slope = -blocked_dot(self%workspace%ws_rhs_flat, self%workspace%ws_rhs_flat, self%team_size())
-      end if
-
-      ! Backtracking line search with safeguarded quadratic interpolation of
-      ! the merit function phi(a) = 0.5*||F(gamma - a*delta)||^2
-      !
-      ! - a rejected step's next trial minimises the quadratic model through
-      !   phi(0), phi'(0) = slope and the latest phi(a), clamped to
-      !   [0.1, tau]*a (Dennis-Schnabel safeguards)
-      ! - the interpolation can shrink faster than fixed tau-halving
-      ! - line_search_max_iter caps rejected backtracking trials, independently
-      !   of the alpha floor; accepted full steps may be extended below
-      phi0 = 0.5_wp*field_square_sum(self%workspace%ws_f_curr, self%team_size())
-      abs_slope = abs(slope)
-      armijo_rhs = self%params%line_search_c*abs_slope
-      alpha = 1.0_wp
-      accepted = .false.
-      ls_iter = 0
-      ! slope < 0 here unless the residual underflows to zero
-      do while (slope < 0.0_wp)
-         ls_iter = ls_iter + 1
-         call trial_field(gamma, self%workspace%ws_delta, alpha, self%workspace%ws_gamma_trial, self%team_size())
-         call residual_fn%residual(self%workspace%ws_gamma_trial, self%workspace%ws_f_trial, feasible, gmres_error)
-         self%nresidual_total = self%nresidual_total + 1
-         if (allocated(gmres_error)) feasible = .false.
-         if (feasible) then
-            phi_a = 0.5_wp*field_square_sum(self%workspace%ws_f_trial, self%team_size())
-            feasible = ieee_is_finite(phi_a)
-         end if
-         if (feasible) then
-            armijo_lhs = phi0 - phi_a
-            if (armijo_lhs >= alpha*armijo_rhs) then
-               ! Sufficient decrease achieved: keep this Newton step regardless of
-               ! how small alpha is, so a valid short step is not thrown away in
-               ! favour of the weaker Picard fallback below
-               accepted = .true.
-               exit
-            end if
-            ! Minimiser of the quadratic model through phi(0), phi'(0), phi(a)
-            ! Armijo failure implies denom > 0, but guard against roundoff
-            denom = 2.0_wp*(phi_a - phi0 + alpha*abs_slope)
-            if (denom > 0.0_wp) then
-               alpha_new = abs_slope*alpha*alpha/denom
-               alpha_new = min(max(alpha_new, 0.1_wp*alpha), self%params%line_search_tau*alpha)
-            else
-               alpha_new = self%params%line_search_tau*alpha
-            end if
-            alpha = alpha_new
+      ! Retry just the linear solve and line search. The Newton state, forcing
+      ! term and frozen derivative are unchanged until a direction is accepted.
+      direction: do
+         single = associated(residual_fn%single) .and. self%jvp_ready .and. flexible .and. self%precond_valid_state
+         if (single) single = .not. residual_fn%single%failed
+         call self%ctx%timer%start("Krylov solve")
+         has_model_slope = .false.
+         slope = 0.0_wp
+         if (single) then
+            self%nrecycled = 0
+            call self%workspace%release_basis()
+            call residual_fn%single%solve(self%workspace%ws_rhs_flat, self%workspace%ws_delta_flat, &
+               & min(self%params%restart, self%params%max_krylov), self%eta_current, self%params%cgs2, &
+               & attempt_iters, slope, gmres_feasible)
+            self%njvp_total = self%njvp_total + attempt_iters
+            has_model_slope = .true.
+         else if (self%precond_valid_state .and. flexible) then
+            call self%flexible_solve(residual_fn, gamma, self%workspace%ws_f_curr, &
+                                     self%workspace%ws_rhs_flat, self%workspace%ws_delta_flat, &
+                                     self%eta_current, gmres_feasible, gmres_error, &
+                                     gmres_iters=attempt_iters, slope_out=slope, has_slope=has_model_slope)
          else
-            ! Infeasible trial: no merit value to interpolate; shrink by tau
-            alpha = self%params%line_search_tau*alpha
+            call self%linear_solve(residual_fn, gamma, self%workspace%ws_f_curr, &
+                                   self%workspace%ws_rhs_flat, self%workspace%ws_delta_flat, &
+                                   self%eta_current, self%precond_valid_state, &
+                                   gmres_feasible, gmres_error, &
+                                   gmres_iters=attempt_iters)
          end if
-         if (alpha < self%params%line_search_min_alpha) exit
-         if (ls_iter >= self%params%line_search_max_iter) exit
-      end do
+         call self%ctx%timer%stop("Krylov solve")
+         ! Count each attempt once, including work discarded before a precision retry.
+         self%gmres_iters_last = self%gmres_iters_last + attempt_iters
+         self%gmres_iters_total = self%gmres_iters_total + attempt_iters
+         self%nkrylov_total = self%nkrylov_total + attempt_iters
+         if (allocated(gmres_error)) gmres_feasible = .false.
+         if (single .and. .not. gmres_feasible) then
+            call residual_fn%single%reject()
+            cycle direction
+         end if
+         if (.not. gmres_feasible) then
+            feasible = .false.
+            if (allocated(gmres_error)) call move_alloc(gmres_error, error)
+            return
+         end if
+
+         call unpack_vector(self%workspace%ws_delta_flat, self%workspace%ws_delta, self%team_size())
+
+         ! The single-cycle identity -b^T (J delta) = -(||b||^2 - rho^2) uses the
+         ! active Krylov operator. With relaxed products this is a model slope.
+         ! Every acceptance test below uses a full-accuracy nonlinear residual.
+         if (.not. has_model_slope) then
+            call self%apply_jacobian(residual_fn, gamma, self%workspace%ws_f_curr, self%workspace%ws_delta_flat, &
+                                     self%workspace%ws_w, gmres_feasible, gmres_error)
+            if (allocated(gmres_error)) then
+               gmres_feasible = .false.
+               deallocate (gmres_error)
+            end if
+            ! Use the Newton model scale when the extra directional product fails.
+            slope = -2.0_wp*phi0
+            if (gmres_feasible) slope = -blocked_dot(self%workspace%ws_rhs_flat, self%workspace%ws_w, self%team_size())
+         end if
+         if (.not. ieee_is_finite(slope)) slope = -2.0_wp*phi0
+         if (slope >= 0.0_wp) then
+            call copy_vector(self%workspace%ws_rhs_flat, self%workspace%ws_delta_flat, self%team_size())
+            call unpack_vector(self%workspace%ws_delta_flat, self%workspace%ws_delta, self%team_size())
+            ! Picard direction, with the same residual-scaled descent model.
+            slope = -2.0_wp*phi0
+         end if
+
+         ! Backtracking line search with safeguarded quadratic interpolation of
+         ! the merit function phi(a) = 0.5*||F(gamma - a*delta)||^2
+         !
+         ! - a rejected step's next trial minimises the quadratic model through
+         !   phi(0), phi'(0) = slope and the latest phi(a), clamped to
+         !   [0.1, tau]*a (Dennis-Schnabel safeguards)
+         ! - the interpolation can shrink faster than fixed tau-halving
+         ! - line_search_max_iter caps rejected backtracking trials, independently
+         !   of the alpha floor; accepted full steps may be extended below
+         abs_slope = abs(slope)
+         armijo_rhs = self%params%line_search_c*abs_slope
+         alpha = 1.0_wp
+         accepted = .false.
+         phi_a = huge(1.0_wp)
+         ls_iter = 0
+         ! slope < 0 here unless the residual underflows to zero
+         do while (slope < 0.0_wp)
+            ls_iter = ls_iter + 1
+            call trial_field(gamma, self%workspace%ws_delta, alpha, self%workspace%ws_gamma_trial, self%team_size())
+            call residual_fn%residual(self%workspace%ws_gamma_trial, self%workspace%ws_f_trial, feasible, gmres_error)
+            self%nresidual_total = self%nresidual_total + 1
+            if (allocated(gmres_error)) feasible = .false.
+            if (feasible) then
+               phi_a = 0.5_wp*field_square_sum(self%workspace%ws_f_trial, self%team_size())
+               feasible = ieee_is_finite(phi_a)
+            end if
+            if (feasible) then
+               armijo_lhs = phi0 - phi_a
+               if (armijo_lhs >= alpha*armijo_rhs) then
+                  ! Sufficient decrease achieved: keep this Newton step regardless of
+                  ! how small alpha is, so a valid short step is not thrown away in
+                  ! favour of the weaker Picard fallback below
+                  accepted = .true.
+                  exit
+               end if
+               ! Minimiser of the quadratic model through phi(0), phi'(0), phi(a)
+               ! Armijo failure implies denom > 0, but guard against roundoff
+               denom = 2.0_wp*(phi_a - phi0 + alpha*abs_slope)
+               if (denom > 0.0_wp) then
+                  alpha_new = abs_slope*alpha*alpha/denom
+                  alpha_new = min(max(alpha_new, 0.1_wp*alpha), self%params%line_search_tau*alpha)
+               else
+                  alpha_new = self%params%line_search_tau*alpha
+               end if
+               alpha = alpha_new
+            else
+               ! Infeasible trial: no merit value to interpolate; shrink by tau
+               alpha = self%params%line_search_tau*alpha
+            end if
+            if (alpha < self%params%line_search_min_alpha) exit
+            if (ls_iter >= self%params%line_search_max_iter) exit
+         end do
+
+         if (.not. single) exit direction
+         if (accepted .and. phi_a <= max_single_ratio*phi0) exit direction
+         call residual_fn%single%reject()
+         if (allocated(gmres_error)) deallocate (gmres_error)
+         feasible = .true.
+      end do direction
 
       ! Extend a full step that still leaves much of the merit: double alpha up
       ! to alpha_max while each longer step is feasible, meets the Armijo test,

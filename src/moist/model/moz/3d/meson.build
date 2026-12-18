@@ -7,6 +7,7 @@ srcs += files(
   'kernel.f90',
   'parameters.f90',
   'preconditioner.f90',
+  'single.f90',
   'susceptibility.f90',
   'type.f90',
 )

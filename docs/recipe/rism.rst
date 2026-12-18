@@ -154,58 +154,176 @@ Both potential groups accept ``ng_split`` (default true) and ``alpha``
 (default ``1.0`` in inverse bohr). The bulk mixing choice also applies to UV
 tables. Missing LJ/charge data and unused explicit arrays are errors.
 
-For an atom-centred 3D point grid, replace the Cartesian grid group with:
+.. _rism-molecular-presets:
+
+Molecular grids
+~~~~~~~~~~~~~~~
+
+For an atom-centred 3D calculation, keep the solute, potential, closure and
+solvent settings. Replace the Cartesian grid and any previous numerical
+overrides with this table, as in ``examples/rism/run3d-molecular.toml``.
 
 .. code-block:: toml
 
-   [grid]
-   kind = "molecular"
+   [grid.molecular]
+   preset = "default"
+
+Start with ``default``. Use ``coarse`` for screening, ``fine`` for a larger
+domain and ``ultrafine`` to check sensitivity to further refinement. Each
+step increases the intended resolution and the memory needed for the
+molecular points or Fourier modes. The error in an individual energy or
+gradient can change in either direction. For small energy differences,
+use the same preset for all structures and check a finer one.
+
+The selector is case insensitive and implies ``grid.kind = "molecular"``.
+An explicit conflicting kind is an error. Without a preset, existing files
+retain their original defaults. In particular, ``kind = "molecular"`` alone
+selects 50 HandyMod shells to 10 bohr, constant degree 35, power width 1,
+and no UV preconditioner. The selector leaves the closure, pressure
+correction, electrostatic convention, solvent model, potentials and
+checkpoint policy under user control.
+
+Preset settings
+^^^^^^^^^^^^^^^
+
+The radial cutoff ``rmax`` and reciprocal-grid spacing parameter ``dr`` are
+in bohr. The UV column is the RMS residual threshold. The NUFFT column
+is the requested transform tolerance.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Preset
+     - Shells
+     - ``rmax``
+     - ``dr``
+     - Points per shell
+     - UV
+     - NUFFT
+   * - ``coarse``
+     - 64
+     - 24
+     - 0.60
+     - 50–2354
+     - 1e-8
+     - 1e-6
+   * - ``default``
+     - 64
+     - 24
+     - 0.60
+     - 110–5810
+     - 1e-9
+     - 1e-7
+   * - ``fine``
+     - 80
+     - 30
+     - 0.55
+     - 110–5810
+     - 1e-9
+     - 1e-7
+   * - ``ultrafine``
+     - 96
+     - 36
+     - 0.50
+     - 146–5810
+     - 1e-10
+     - 1e-7
+
+All four use the stretched midpoint rule (ratio 2.5, transition 0.55,
+width 0.12), power-Voronoi partitioning (half-width 6 bohr squared),
+a reciprocal buffer of 2 bohr per side and automatic FINUFFT upsampling.
+The Lebedev grids use target arc spacings in four radial bands, in bohr.
+
+* ``coarse`` uses edges ``[1.2, 6, 12]`` and spacings ``[0.50, 0.36, 0.70, 1.45]``.
+* ``default`` and ``fine`` use edges ``[1.2, 6.5, 14]`` and spacings ``[0.40, 0.25, 0.50, 1.00]``.
+* ``ultrafine`` keeps those edges and uses spacings ``[0.35, 0.22, 0.44, 0.70]``.
+
+The UV solver is JFNK with a limit of 128 iterations, a cold closure ramp
+at RMS 1e-5, and a Cartesian auxiliary preconditioner. The auxiliary
+lattice follows the closure and the physical box, independently of thread
+count. Inner solves use up to eight iterations, a relative target of 0.005
+and automatic precision. Extra double-precision verification is off.
+For HNC the initial Newton forcing term ``solver.jfnk.eta0`` is 0.1 to
+reduce branch sensitivity. It remains 0.5 for other closures.
+The early molecular Jacobian products use ``jvp_tol = 1e-3``. The solvent
+VV tolerance is 1e-11. See :ref:`moz-3d-aux-guess`.
+
+All molecular presets default to ``solver.jfnk.inner_precision = "fp32"``.
+On compatible grids FGMRES computes Newton and adjoint corrections in
+single precision. Both solvers check the residual in double precision
+and retry a failed or weak step in double precision. Set
+``solver.jfnk.inner_precision = "fp64"`` to force double precision for both
+solves and their auxiliary lattices. See :ref:`moz-3d-jvp` for details.
+
+.. important::
+
+   A tight residual tests the discretized equations. It does not bound
+   quadrature errors or identify a unique nonlinear solution. Check the
+   orientation and cutoff dependence of charged systems in particular.
+   Cartesian reference energies for ions also depend on box size and the
+   treatment of long-range electrostatics. The Hünenberger correction
+   requires a Cartesian grid. For difficult HNC calculations, compare
+   initial fields at fixed grid and closure before interpreting differences.
+
+Individual overrides
+^^^^^^^^^^^^^^^^^^^^
+
+Every explicit value overrides the preset, independent of table order.
+The following input changes the radial count, disables early transform
+relaxation and requests double precision for the solver and preconditioner.
+
+.. code-block:: toml
 
    [grid.molecular]
-   partition = "pvoronoi"  # "becke", "ssf", "pvoronoi"
-   becke_k = 3
-   ssf_a = 0.64
-   power_width = 1.0    # bohr^2
-   weight_pruning_cutoff = 1e-14  # bohr^3
-   partition_pruning_cutoff = 0.0
-   dr = 0.6            # bohr; controls the reciprocal lattice
-   kbuffer = 2.0       # bohr
-   nufft_tolerance = 1e-6
-   nufft_upsampfac = 0.0  # automatic FINUFFT internal upsampling
+   preset = "fine"
 
    [grid.molecular.radial]
-   npts = 50
-   mapping = "handymod"     # "handymod" or "linear"
-   rmax = 10.0          # bohr; outer radius of the mapping
-   handymod_exponent = 2.0  # dimensionless; finite and positive; handymod only
+   npts = 88
 
-   [grid.molecular.angular]
-   degree = 35
+   [solver.jfnk]
+   jvp_tol = 0.0
+   inner_precision = "fp64"
 
-The radial midpoint nodes are mapped onto [0, ``rmax``]. ``radial.mapping = "handymod"``
-(default) uses the bounded HandyMod map, which places the shells densely near the nucleus
-and accepts a real ``radial.handymod_exponent``, including values below one.
-``radial.mapping = "linear"`` spaces the shells evenly, r_i = (i - 1/2) ``rmax``/``npts``,
-and ignores ``handymod_exponent``. A larger radial and
-angular recipe uses ``radial.npts = 50``, ``angular.degree = 77`` (2030 Lebedev
-points per shell), ``radial.rmax = 16.0`` and ``radial.handymod_exponent = 0.34``.
-These paths are relative to ``grid.molecular``. Set the reciprocal spacing ``dr``
-and NUFFT tolerance in ``grid.molecular``. Explicit input values override the compiled defaults.
-``nufft_upsampfac`` defaults to ``0.0`` for FINUFFT's automatic choice; a finite
+To pin a lattice, set ``precond_aux_n`` and optionally ``precond_coarse_n``
+under ``[solver.jfnk]``. To isolate preconditioning set ``aux_guess = "off"``
+under ``[convergence]``. An explicit solver incompatible with the inherited
+preconditioner disables it. An explicitly incompatible combination is
+rejected. For a Fortran host, call ``input%init_defaults()``, set
+``input%uv%closure``, call ``input%set_molecular_preset("fine", error)``,
+check ``error`` and set
+individual fields before validation. Full parameter files include overrides, so remove
+those overrides when switching the preset in such a file.
+
+Alternative radial rules include ``chebyshev2`` and ``gauss_legendre``.
+Mappings include ``linear``, ``handymod``, ``becke`` and ``knowles``.
+When the mapping is omitted, ``handymod_exponent`` selects HandyMod.
+Likewise, ``degree`` selects a constant angular policy if the policy is
+omitted. A single arc spacing without edges specifies one band.
+For ``sector``, give one value in ``degrees`` per band, one more than
+the number of ``edges``. In an input file, switching from arc to constant or
+sector clears the inherited edges and bounds. Explicit ``min_points`` and
+``max_points`` still apply. Zero selects the policy's own bound.
+
+In Fortran, call ``input%grid%molecular%angular%set_policy("sector", error)``
+after choosing a preset. Check ``error``, then set ``degrees`` and any explicit
+``edges`` or point bounds. Changing policies this way restores the new policy's
+defaults. Selecting the active policy keeps its settings. Assigning ``%policy``
+directly changes only the name.
+
+``nufft_upsampfac`` defaults to ``0.0`` for FINUFFT's automatic choice. A finite
 value greater than one fixes its internal FFT upsampling factor. Common choices
-are ``1.25`` (smaller FFT and lower memory use, but wider spreading kernels) and
-``2.0`` (larger FFT, narrower kernels and tighter achievable accuracy).
+are ``1.25`` (slightly faster and lower memory use at moderate tolerances such as ``1e-5``)
+and ``2.0`` (larger FFT, narrower kernels and tighter achievable accuracy).
 This setting leaves the molecular points and requested reciprocal grid unchanged.
 FINUFFT reports an error if the chosen factor cannot achieve ``nufft_tolerance``.
-HandyMod requires ``rmax > 2**handymod_exponent - 1`` in bohr; its constructor
+HandyMod requires ``rmax > 2**handymod_exponent - 1`` in bohr. Its constructor
 rejects incompatible radial bounds.
 
 ``grid.kind`` is the only setting directly under ``[grid]``. Radial, Cartesian
 and molecular settings live under ``[grid.radial]``, ``[grid.cartesian]`` and
-``[grid.molecular]`` respectively. The groups can coexist, so changing only
-``kind`` switches grids while retaining each grid's settings. All groups are
-validated and preserved in written files; printed tables show only the active
-grid. Move the settings of older flat ``[grid]`` inputs into the matching group.
+``[grid.molecular]`` respectively. The groups can coexist. Remove any molecular preset
+before switching to another kind. All groups are validated and preserved in
+written files. Printed tables show only the active grid. Move the settings of older flat ``[grid]`` inputs into the matching group.
 The bulk solvent's ``solvent.grid`` settings retain their existing layout.
 
 Within ``grid.molecular``, radial settings live under ``[grid.molecular.radial]``
@@ -222,14 +340,17 @@ Molecular partitions are independent of the radial and angular recipe:
   exactly zero weight; ``ssf_a`` is the switch half-width in ``(0, 1]`` (default 0.64).
 * ``pvoronoi``: fuzzy power-Voronoi partition with a C-infinity switch and
   regions of exactly zero weight; ``power_width > 0`` sets the power-coordinate
-  half-width in bohr squared (default 1.0).
+  half-width in bohr squared (1.0 without a preset).
 
 Only the selected partition's switch parameter is used. The switch parameters
 can coexist in the molecular table, so changing ``partition`` is enough to
 compare schemes. ``weight_pruning_cutoff`` removes points with smaller absolute
 integration weights (bohr cubed); ``partition_pruning_cutoff`` removes points with
 smaller dimensionless owner-partition weights. Set both to zero to remove only
-exactly zero-weight points. Angular degree remains constant across radial shells.
+exactly zero-weight points. Without a preset, ``policy = "constant"`` keeps
+the same angular resolution on every shell. All molecular presets use
+``policy = "arc"`` to vary resolution with radius. Use ``policy = "sector"``
+to assign a degree to each radial band.
 
 Unknown keys, including old flat grid settings, are rejected. Native closure
 and solver validation determines which numerical options are available.

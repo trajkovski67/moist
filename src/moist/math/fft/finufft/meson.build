@@ -4,9 +4,7 @@
 # - CPU FFTs on moist's ducc0 subset (FINUFFT_USE_DUCC0, headers via fft_inc);
 #   the ducc0 infra objects come from moist_fft and are never compiled twice
 # - moist's portable project flags only: no -march, no fast-math
-# - double precision only (moist has no float path): the precision sources are
-#   compiled once without FINUFFT_SINGLE, and the float entry points are removed
-#   from the vendored sources (see PROVENANCE.md)
+# - compile the precision kernels twice, sharing the interfaces and FFT backend
 # - every header path (include/, xsimd, ducc0) stays on these targets; Fortran
 #   compiles only link against them
 finufft_inc = [include_directories('include'), fft_inc]
@@ -38,6 +36,19 @@ finufft_helper_lib = static_library(
   implicit_include_directories: false,
 )
 
+# Compile FP32 separately for its macro. Both precisions call back into the
+# shared FFT backend, so put their objects in one archive for single-pass linkers.
+finufft_single_lib = static_library(
+  'moist_finufft_single',
+  sources: finufft_precision_cpp,
+  build_by_default: false,
+  include_directories: finufft_inc,
+  cpp_args: finufft_args + ['-DFINUFFT_SINGLE'],
+  dependencies: finufft_deps,
+  override_options: ['cpp_std=c++17'],
+  implicit_include_directories: false,
+)
+
 finufft_lib = static_library(
   'moist_finufft',
   sources: finufft_precision_cpp + files(
@@ -46,6 +57,7 @@ finufft_lib = static_library(
     'src' / 'utils.cpp',
     'fortran' / 'finufftfort.cpp',
   ),
+  objects: finufft_single_lib.extract_all_objects(recursive: false),
   include_directories: finufft_inc,
   cpp_args: finufft_args,
   dependencies: finufft_deps,

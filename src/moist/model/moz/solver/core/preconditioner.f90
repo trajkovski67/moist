@@ -6,7 +6,7 @@
 !>   transpose system
 !> - Flexible (`flexible` true): the action may change between applications, e.g. when it
 !>   runs an inner iteration; the solver applies it on the right with flexible GMRES, which
-!>   keeps every preconditioned direction; the transpose solve refuses it
+!>   keeps every preconditioned direction for either primal or transpose solves
 !> - Scratch and counters may change
 !> - Fallback filters share this interface but act outside the inner solve
 !> - Concrete 1D operators live in model/moz/1d/preconditioner, the 3D one in

@@ -15,21 +15,26 @@
 !>   test of its own
 module test_moz_3d_preconditioner
    use, intrinsic :: ieee_arithmetic, only: ieee_value, ieee_quiet_nan, ieee_is_finite
-   use mctc_env, only: wp, moist_error => error_type
+   use, intrinsic :: iso_fortran_env, only: int64
+   use mctc_env, only: wp, sp, moist_error => error_type
    use mctc_io, only: structure_type, new
    use testdrive, only: new_unittest, unittest_type, error_type, check
    use moist_math_lapack, only: getrf, getrs, lapack_gels
    use moist_math_lapack_kinds, only: lapack_ik
    use moist_math_grid_3d_base, only: moist_math_grid_3d_type
    use moist_math_grid_3d_molecular, only: moist_math_grid_3d_molecular_type, new_molecular_point_grid
-   use moist_math_grid_3d_cartesian, only: moist_math_grid_3d_cartesian_type, new_cartesian_point_grid
+   use moist_math_grid_3d_cartesian, only: moist_math_grid_3d_cartesian_type, new_cartesian_point_grid, &
+      & new_cartesian_box_grid
    use moist_math_grid_atomic_recipe, only: moist_math_grid_atomic_recipe_type
    use moist_model_moz_3d_susceptibility, only: uv3d_susceptibility_type
+   use moist_model_moz_solvent_vv, only: solvent_vv_type
    use moist_math_grid_deposit, only: grid_deposit_type
    use moist_model_moz_3d_preconditioner, only: uv3d_aux_preconditioner_type, uv3d_aux_statistics_type, &
       & uv3d_aux_response_source_type, uv3d_aux_level_type, new_uv3d_aux_level
    use moist_model_moz_3d_preconditioner_krylov, only: bounded_operator_type, bounded_gmres_type, &
       & bounded_gmres_result_type
+   use moist_model_moz_3d_preconditioner_krylov_sp, only: operator_sp => bounded_operator_type, &
+      & gmres_sp => bounded_gmres_type, result_sp => bounded_gmres_result_type
    use moist_model_moz_solver_jfnk_kernels, only: upper_backsolve
    use test_helpers, only: get_qc_handymod_recipe, expect_moist_error, get_test_water
    implicit none(type, external)
@@ -56,8 +61,20 @@ module test_moz_3d_preconditioner
       procedure :: precondition => dense_precondition
    end type dense_operator_type
 
+   !> Scaled FP32 operator with an optional perturbation at the verification step.
+   type, extends(operator_sp) :: roundoff_operator_type
+      integer :: nproduct = 0
+      real(sp) :: scale = 1.0_sp, perturbation = 0.0_sp
+   contains
+      procedure :: matvec => roundoff_matvec
+   end type roundoff_operator_type
+
+   !> Rounds to 1 in real32, while its square rounds to the next float above 1.
+   real(wp), parameter :: cancellation_ratio = 1.0_wp + 3.0_wp*2.0_wp**(-26)
+
    !> Two-site response of `coupling` at the k-points of a lattice
    type, extends(uv3d_aux_response_source_type) :: synthetic_source_type
+      logical :: cancellation = .false., tiny_diagonal = .false.
    contains
       procedure :: tabulate => synthetic_tabulate
    end type synthetic_source_type
@@ -75,11 +92,13 @@ contains
          & new_unittest("krylov_dense", test_krylov_dense), &
          & new_unittest("krylov_flexible", test_krylov_flexible), &
          & new_unittest("krylov_bounded", test_krylov_bounded), &
+         & new_unittest("krylov_subnormal", test_krylov_subnormal), &
          & new_unittest("krylov_identity", test_krylov_identity), &
          & new_unittest("krylov_breakdown", test_krylov_breakdown), &
          & new_unittest("krylov_rejected", test_krylov_rejected), &
          & new_unittest("dense_direct", test_dense_direct), &
          & new_unittest("dense_nested", test_dense_nested), &
+         & new_unittest("direct_2to1_cartesian", test_direct_2to1_cartesian), &
          & new_unittest("identity_derivative", test_identity_derivative), &
          & new_unittest("unseen_modes", test_unseen_modes), &
          & new_unittest("fallback", test_fallback), &
@@ -106,6 +125,19 @@ contains
       if (self%nonfinite) y(1) = ieee_value(1.0_wp, ieee_quiet_nan)
       ok = .true.
    end subroutine dense_matvec
+
+   !> At unit scale with b = [0, 1], the initial residual [1, 0] is orthogonal to its
+   !> image [0, 1]. One step leaves the residual norm exactly one.
+   subroutine roundoff_matvec(self, x, y, ok)
+      class(roundoff_operator_type), intent(inout) :: self
+      real(sp), contiguous, intent(in) :: x(:)
+      real(sp), contiguous, intent(out) :: y(:)
+      logical, intent(out) :: ok
+      self%nproduct = self%nproduct + 1
+      y = self%scale*[-x(2), x(1) + x(2)]
+      if (self%nproduct == 3) y(1) = y(1) - self%perturbation
+      ok = .true.
+   end subroutine roundoff_matvec
 
    !> z = q, or alternately two different diagonal scalings of q
    subroutine dense_precondition(self, q, z, ok)
@@ -279,7 +311,66 @@ contains
          & "bounded solve: accepted after two steps and four products")
       if (allocated(error)) return
       call check(error, norm2(b - matmul(op%a, x)) < norm2(b - matmul(op%a, b)), "residual not reduced")
+      if (.not. allocated(error)) call check_single_acceptance(error)
    end subroutine test_krylov_bounded
+
+   !> Allow a one-ulp increase in the verified FP32 norm and reject real growth.
+   subroutine check_single_acceptance(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(roundoff_operator_type) :: op
+      type(gmres_sp) :: gmres
+      type(result_sp) :: result
+      real(sp), parameter :: b(2) = [0.0_sp, 1.0_sp]
+      real(sp) :: x(2)
+
+      call gmres%setup(2, 1, 1)
+      op%perturbation = epsilon(1.0_sp)
+      call gmres%solve(op, b, x, 0.0_sp, result)
+      call check(error, result%accepted .and. result%nmatvec == 3, "FP32 residual rejected for roundoff")
+      if (allocated(error)) return
+      op%nproduct = 0
+      op%perturbation = 1.0e-3_sp
+      call gmres%solve(op, b, x, 0.0_sp, result)
+      call check(error, .not. result%accepted .and. result%nmatvec == 3, "FP32 residual growth accepted")
+   end subroutine check_single_acceptance
+
+   !> Exercise subnormal norms at the initial residual and the second basis vector.
+   subroutine test_krylov_subnormal(error)
+      use, intrinsic :: ieee_arithmetic, only: ieee_support_denormal, ieee_support_underflow_control, &
+         & ieee_get_underflow_mode, ieee_get_flag, ieee_set_flag, ieee_overflow, ieee_invalid
+      use testdrive, only: skip_test
+      type(error_type), allocatable, intent(out) :: error
+      type(roundoff_operator_type) :: op
+      type(gmres_sp) :: gmres
+      type(result_sp) :: result
+      real(sp), parameter :: small = tiny(1.0_sp)/16.0_sp
+      real(sp) :: b(2), x(2)
+      logical :: gradual, previous(2), raised(2)
+      integer :: i
+
+      gradual = ieee_support_denormal(1.0_sp)
+      if (ieee_support_underflow_control(1.0_sp)) call ieee_get_underflow_mode(gradual)
+      if (.not. gradual) then
+         call skip_test(error, "FP32 subnormals require gradual underflow")
+         return
+      end if
+      call gmres%setup(2, 2, 1)
+      do i = 1, 2
+         ! Scale either the right-hand side (small beta) or operator (small hnorm).
+         b = [0.0_sp, merge(small, 0.125_sp, i == 1)]
+         op%scale = merge(1.0_sp, small, i == 1)
+         call ieee_get_flag([ieee_overflow, ieee_invalid], previous)
+         call ieee_set_flag([ieee_overflow, ieee_invalid], .false.)
+         call gmres%solve(op, b, x, 0.005_sp, result)
+         call ieee_get_flag([ieee_overflow, ieee_invalid], raised)
+         call ieee_set_flag([ieee_overflow, ieee_invalid], previous)
+         call check(error, .not. any(raised), "exception normalizing a subnormal FP32 vector")
+         if (allocated(error)) return
+         call check(error, result%accepted .and. result%iterations == 2 .and. &
+            & maxval(abs(op%scale*x - [b(2), 0.0_sp])) <= 1.0e-4_sp*b(2), "wrong subnormal FP32 solve")
+         if (allocated(error)) return
+      end do
+   end subroutine test_krylov_subnormal
 
    !> The identity operator: accepted at once with x = b
    subroutine test_krylov_identity(error)
@@ -411,6 +502,20 @@ contains
       type(uv3d_susceptibility_type), intent(out) :: response
       type(moist_error), allocatable, intent(out) :: error
       call synthetic_response(grid, response)
+      if (self%cancellation) then
+         ! P-I annihilates [1, r] in double precision. In single precision the
+         ! rounded matrix is no longer rank one, even if I was subtracted first.
+         response%values(1, 1, :) = 1.0_wp + 0.25_wp*cancellation_ratio**2
+         response%values(2, 2, :) = 1.25_wp
+         response%values(1, 2, :) = -0.25_wp*cancellation_ratio
+         response%values(2, 1, :) = -0.25_wp*cancellation_ratio
+      else if (self%tiny_diagonal) then
+         ! An increment below real32 epsilon must survive identity subtraction.
+         response%values(1, 1, :) = 1.0_wp + 1.0e-8_wp
+         response%values(2, 2, :) = 1.0_wp + 1.0e-8_wp
+         response%values(1, 2, :) = -1.0e-8_wp
+         response%values(2, 1, :) = -1.0e-8_wp
+      end if
    end subroutine synthetic_tabulate
 
    !> Closure derivative of a KH-like range on the grid points
@@ -566,7 +671,9 @@ contains
       type(bounded_gmres_type) :: gmres
       type(bounded_gmres_result_type) :: result
       real(wp), allocatable :: jac(:, :), b(:), z(:), ref(:), v(:), out(:), rv(:), pz(:), expect(:), dcdt(:, :), d(:, :)
+      real(sp), allocatable :: x(:), y(:)
       integer :: i, ncell
+      logical :: ok
 
       call aux_fixture(grid, aux, 4, coarse_n, 128, 1.0e-14_wp, err)
       call check(error, .not. allocated(err), "fixture failed")
@@ -618,6 +725,70 @@ contains
       else
          call check(error, stats%nsolve(2) == 0, "a direct lattice solve used a coarse lattice")
       end if
+      if (allocated(error)) return
+      call check(error, .not. aux%can_apply_sp(), "tight double lattice was eligible for single vectors")
+      if (allocated(error)) return
+      ! Rebuilding an attached transpose preconditioner must restore the primal action.
+      call aux%set_transpose(.true.)
+      call aux%setup(grid, source, 1.7_wp, 4, coarse_n, 16, 1.0e-5_wp, 2, err)
+      call check(error, .not. allocated(err), "single lattice setup failed")
+      if (allocated(error)) return
+      call check(error, .not. aux%attached(), "setup retained the previous attachment")
+      if (allocated(error)) return
+      call aux%attach()
+      call check(error, aux%can_apply_sp(), "single lattice was not eligible before the first Newton step")
+      if (allocated(error)) return
+      x = real(v, sp)
+      allocate (y(size(x)))
+      call aux%apply_sp(x, y, ok)
+      call check(error, .not. ok, "used a stale derivative after setup")
+      if (allocated(error)) return
+      call aux%refresh(dcdt)
+      call aux%apply_sp(x, y, ok)
+      call check(error, ok, "native single lattice solve failed")
+      if (allocated(error)) return
+      call check(error, maxval(abs(real(y, wp) - expect)) <= 2.0e-5_wp*maxval(abs(expect)), &
+         & "native single action differs from dense reference")
+      if (allocated(error)) return
+      stats = aux%statistics()
+      call check(error, stats%napply == 1 .and. stats%niteration(1) > 0 .and. all(stats%nfallback == 0) .and. &
+         & stats%nsolve(2) == merge(stats%niteration(1), 0_int64, coarse_n == 2), "single lattice work counters")
+      if (allocated(error)) return
+      ! On W v, the transpose path restricts to R v and returns W times
+      ! the correction with the dense transposed lattice inverse.
+      call aux%set_transpose(.true.)
+      call dense_solve(transpose(jac), rv, ref, error)
+      if (allocated(error)) return
+      call interpolate_columns(deposit, grid%ngrid, ncell, ref - rv, pz)
+      expect = (v + pz)*[grid%w, grid%w]
+      x = real(v*[grid%w, grid%w], sp)
+      call aux%apply_sp(x, y, ok)
+      call check(error, ok, "single transpose lattice solve failed")
+      if (allocated(error)) return
+      call check(error, maxval(abs(real(y, wp) - expect)) <= 2.0e-5_wp*maxval(abs(expect)), &
+         & "native single transpose action differs from dense reference")
+      if (allocated(error)) return
+      call aux%detach()
+      call aux%attach()
+      if (coarse_n == 2) then
+         ! The nested coarse tolerance may be relaxed only on FP32 steps.
+         call check(error, index(aux%describe(1.0_wp), "coarse rtol") > 0, "missing relaxed coarse tolerance")
+         if (allocated(error)) return
+         dcdt(1, 1) = 1.0e40_wp
+         call aux%refresh(dcdt)
+         call check(error, .not. aux%can_apply_sp() .and. index(aux%describe(1.0_wp), "coarse rtol") == 0, &
+            & "FP64 refresh retained the relaxed coarse tolerance")
+         if (allocated(error)) return
+      end if
+      dcdt = 0.0_wp
+      call aux%refresh(dcdt)
+      if (coarse_n == 2) then
+         call check(error, index(aux%describe(1.0_wp), "coarse rtol") > 0, "FP32 coarse tolerance was not restored")
+         if (allocated(error)) return
+      end if
+      call aux%apply_sp(x, y, ok)
+      call check(error, ok .and. all(y == x), "reusing the lattice failed after refreshing the derivative")
+      call aux%detach()
    end subroutine dense_case
 
    !> R of two molecular columns
@@ -765,6 +936,8 @@ contains
       type(uv3d_aux_preconditioner_type) :: aux
       type(uv3d_aux_statistics_type) :: stats
       real(wp), allocatable :: v(:), out(:), dcdt(:, :)
+      real(sp), allocatable :: y(:)
+      logical :: ok
 
       call aux_fixture(grid, aux, 8, 4, 2, 0.1_wp, err)
       call check(error, .not. allocated(err), "fixture failed")
@@ -778,7 +951,56 @@ contains
       stats = aux%statistics()
       call check(error, all(out == v) .and. stats%nfallback(1) == 1 .and. all(ieee_is_finite(out)), &
          & "a failed lattice solve did not return v")
+      if (allocated(error)) return
+      allocate (y(size(v)))
+      call aux%apply_sp(real(v, sp), y, ok)
+      call check(error, .not. ok, "failed single lattice action did not request a retry")
+      if (allocated(error)) return
+      call check_verification_fallback(error)
    end subroutine test_fallback
+
+   !> The single-precision Arnoldi estimate accepts a spurious correction.
+   !> A check with the same operator would fail to detect the increase.
+   subroutine check_verification_fallback(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(moist_error), allocatable :: err
+      type(moist_math_grid_3d_cartesian_type) :: box
+      type(uv3d_aux_preconditioner_type) :: aux
+      type(uv3d_aux_statistics_type) :: stats
+      type(synthetic_source_type) :: source
+      real(wp) :: v(2*8**3), d(8**3, 2)
+      integer :: i
+
+      call new_cartesian_box_grid(box, 8, 1.0_wp, [0.0_wp, 0.0_wp, 0.0_wp], err)
+      call check(error, .not. allocated(err), "verification box failed")
+      if (allocated(error)) return
+      do i = 0, 2
+         source%tiny_diagonal = i == 0
+         source%cancellation = i /= 0
+         call aux%setup(box, source, 1.7_wp, 4, 4, 4, 1.0e-6_wp, 1, err, precision="single", verify=i == 2)
+         call check(error, .not. allocated(err), "verification fixture failed")
+         if (allocated(error)) return
+         d = 1.0_wp
+         if (source%cancellation) d(:, 2) = cancellation_ratio
+         v = 1.0_wp
+         call aux%attach()
+         call aux%refresh(d)
+         call aux%apply(v)
+         call aux%detach()
+         stats = aux%statistics()
+         if (i == 0) then
+            call check(error, stats%single_precision .and. all(v == 1.0_wp) .and. stats%nfallback(1) == 0, &
+               & "Single precision lost the diagonal increment before identity subtraction")
+         else if (i == 1) then
+            call check(error, stats%single_precision .and. maxval(abs(v - 1.0_wp)) > 1.0e-9_wp, &
+               & "test must expose a spurious single-precision correction")
+         else
+            call check(error, all(v == 1.0_wp) .and. stats%nfallback(1) == 1, &
+               & "double verification must reject the spurious correction")
+         end if
+         if (allocated(error)) return
+      end do
+   end subroutine check_verification_fallback
 
    !> More cells than the grid's Fourier modes resolve: capped and reported
    subroutine test_size_cap(error)
@@ -800,7 +1022,44 @@ contains
          & "lattice not capped")
       if (allocated(error)) return
       call check(error, index(aux%describe(1.0_wp), "capped") > 0, aux%describe(1.0_wp))
+      if (allocated(error)) return
+      call check_guess_size(error)
    end subroutine test_size_cap
+
+   !> The 8 x 4 x 4 target permits a 4^3 guess. Its Fourier cap of 8 still
+   !> permits a larger preconditioner, but a standalone 8^3 guess must skip
+   !> both deposition and susceptibility tabulation.
+   subroutine check_guess_size(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(moist_error), allocatable :: err
+      type(moist_math_grid_3d_cartesian_type) :: box
+      type(uv3d_aux_preconditioner_type) :: aux
+      type(synthetic_source_type) :: source
+      type(solvent_vv_type) :: unsolved
+      type(structure_type) :: mol
+
+      call get_test_water(mol)
+      call new_cartesian_point_grid(box, err, 8, 4, 4, 1.5_wp, margin=0.0_wp)
+      if (.not. allocated(err)) call box%update(mol, err)
+      call check(error, .not. allocated(err), "rectangular Cartesian grid failed")
+      if (allocated(error)) return
+      call aux%setup(box, source, 1.0_wp, 64, 64, 2, 0.1_wp, 1, err)
+      call check(error, .not. allocated(err) .and. aux%lattice_size(1) == 8, "guess cutoff limited the preconditioner")
+      if (allocated(error)) return
+
+      ! Only a placed lattice reaches the unsolved solvent.
+      call aux%setup_guess(box, unsolved, "oz", 4, 1, err)
+      call check(error, allocated(err) .and. aux%lattice_size(1) == 4, "guess at the half-grid limit was skipped")
+      if (allocated(error)) return
+      call aux%setup_guess(box, unsolved, "oz", 64, 1, err)
+      call check(error, .not. allocated(err) .and. aux%lattice_size(1) == 0, "oversized guess built a lattice")
+      if (allocated(error)) return
+
+      ! The deposit builder would reject this weight even before placing the lattice.
+      box%w(1) = -1.0_wp
+      call aux%setup_guess(box, unsolved, "oz", 8, 1, err)
+      call check(error, .not. allocated(err), "oversized guess reached the deposit builder")
+   end subroutine check_guess_size
 
    !> Setup from refused sizes, inner settings or grids
    !>
@@ -896,5 +1155,138 @@ contains
       type(error_type), allocatable, intent(out) :: error
       call setup_refused(error, 7)
    end subroutine test_refused_unbuilt_grid
+
+   !> Matrix-free 2:1 Cartesian transfers match deposit in primal, transpose and interpolation
+   subroutine test_direct_2to1_cartesian(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(moist_error), allocatable :: err
+      type(moist_math_grid_3d_cartesian_type) :: box
+      type(uv3d_aux_preconditioner_type) :: aux
+      type(grid_deposit_type) :: deposit
+      type(synthetic_source_type) :: source
+      real(wp), allocatable :: jac(:, :), dcdt(:, :), d(:, :), v(:), out(:), rv(:), ref(:), pz(:), expect(:)
+      real(wp), allocatable :: fc(:, :), fm_fast(:, :), fm_ref(:, :)
+      integer :: i, ncell, ng
+
+      call new_cartesian_box_grid(box, 8, 0.7_wp, [-2.1_wp, 0.4_wp, -1.3_wp], err)
+      call check(error, .not. allocated(err), "cartesian box failed")
+      if (allocated(error)) return
+      call aux%setup(box, source, 1.7_wp, 4, 4, 128, 1.0e-14_wp, 2, err)
+      call check(error, .not. allocated(err), "direct 2:1 aux setup failed")
+      if (allocated(error)) return
+      ng = box%ngrid
+      ncell = 4**3
+      call deposit%build(box%xyz, box%w, 4, aux%side(), err, 1)
+      call check(error, .not. allocated(err), "reference deposit build failed")
+      if (allocated(error)) return
+
+      allocate (fc(ncell, 2), fm_fast(ng, 2), fm_ref(ng, 2))
+      do i = 1, ncell
+         fc(i, 1) = sin(0.23_wp*real(i, wp))
+         fc(i, 2) = cos(0.41_wp*real(i, wp))
+      end do
+      call aux%interpolate_field(fc, fm_fast)
+      call deposit%interpolate(fc, fm_ref, 1)
+      call check(error, maxval(abs(fm_fast - fm_ref)) < 1.0e-14_wp, &
+         & "direct 2:1 interpolation must match grid_deposit_type")
+      if (allocated(error)) return
+
+      allocate (dcdt(ng, 2), d(ncell, 2), v(2*ng), rv(2*ncell), pz(2*ng))
+      do i = 1, ng
+         dcdt(i, 1) = 0.2_wp + 0.15_wp*sin(0.17_wp*real(i, wp))
+         dcdt(i, 2) = 0.25_wp + 0.1_wp*cos(0.13_wp*real(i, wp))
+         v(i) = sin(0.29_wp*real(i, wp)) + 0.3_wp
+         v(ng + i) = cos(0.31_wp*real(i, wp)) - 0.2_wp
+      end do
+      call aux%attach()
+      call aux%refresh(dcdt)
+      call deposit%restrict(dcdt, d, 1)
+      call dense_lattice_jacobian(4, aux%side(), d, jac)
+
+      ! Primal action
+      out = v
+      call aux%apply(out)
+      call restrict_columns(deposit, ng, ncell, v, rv)
+      call dense_solve(jac, rv, ref, error)
+      if (allocated(error)) return
+      call interpolate_columns(deposit, ng, ncell, ref - rv, pz)
+      expect = v + pz
+      call check(error, maxval(abs(out - expect)) <= 1.0e-9_wp*maxval(abs(expect)), &
+         & "direct 2:1 primal action off the dense inverse")
+      if (allocated(error)) return
+
+      ! Transpose action
+      call aux%set_transpose(.true.)
+      out = v
+      call aux%apply(out)
+      call dense_solve(transpose(jac), rv, ref, error)
+      if (allocated(error)) return
+      call interpolate_columns(deposit, ng, ncell, ref - rv, pz)
+      expect = v + pz
+      call check(error, maxval(abs(out - expect)) <= 1.0e-9_wp*maxval(abs(expect)), &
+         & "direct 2:1 transpose action off the dense inverse")
+      if (allocated(error)) return
+      call parallel_cartesian(error)
+   end subroutine test_direct_2to1_cartesian
+
+   !> The slice loops first run in parallel at n=16. Check the optimized path
+   !> against the generic transfer and double products at the same inner rtol.
+   subroutine parallel_cartesian(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(moist_error), allocatable :: err
+      type(moist_math_grid_3d_cartesian_type) :: box
+      type(uv3d_aux_preconditioner_type) :: fast, reference
+      type(uv3d_aux_statistics_type) :: stats, ref_stats
+      type(synthetic_source_type) :: source
+      real(wp), allocatable :: d(:, :), v(:), trial(:), expected(:), field(:, :), a(:, :), b(:, :)
+      integer :: i, mode
+
+      call new_cartesian_box_grid(box, 32, 0.7_wp, [-2.1_wp, 0.4_wp, -1.3_wp], err)
+      if (.not. allocated(err)) call fast%setup(box, source, 1.7_wp, 16, 8, 8, 0.005_wp, 2, err, verify=.true.)
+      call check(error, .not. allocated(err), "parallel Cartesian setup failed")
+      if (allocated(error)) return
+      ! Nudge one weight just beyond the uniform-weight test to select general deposition.
+      box%w(1) = box%w(1)*(1.0_wp + 1.0e-10_wp)
+      call reference%setup(box, source, 1.7_wp, 16, 8, 8, 0.005_wp, 1, err, precision="double", verify=.true.)
+      call check(error, .not. allocated(err), "general Cartesian setup failed")
+      if (allocated(error)) return
+      stats = fast%statistics()
+      ref_stats = reference%statistics()
+      call check(error, stats%direct_2to1 .and. stats%single_precision .and. .not. ref_stats%direct_2to1 .and. &
+         & .not. ref_stats%single_precision, "transfer or precision path was not selected")
+      if (allocated(error)) return
+      allocate (field(16**3, 2), a(box%ngrid, 2), b(box%ngrid, 2))
+      do i = 1, size(field, 1)
+         field(i, :) = [sin(0.23_wp*i), cos(0.41_wp*i)]
+      end do
+      call fast%interpolate_field(field, a)
+      call reference%interpolate_field(field, b)
+      call check(error, maxval(abs(a - b)) < 5.0e-14_wp, "parallel interpolation differs from deposit")
+      if (allocated(error)) return
+      call derivative(box, d)
+      call molecular_vector(box, v)
+      call fast%attach()
+      call reference%attach()
+      call fast%refresh(d)
+      call reference%refresh(d)
+      do mode = 1, 2
+         call fast%set_transpose(mode == 2)
+         call reference%set_transpose(mode == 2)
+         trial = v
+         expected = v
+         call fast%apply(trial)
+         call reference%apply(expected)
+         call check(error, maxval(abs(trial - expected)) <= 2.0e-5_wp*maxval(abs(expected)), &
+            & "parallel mixed-precision action differs from double precision")
+         if (allocated(error)) return
+      end do
+      stats = fast%statistics()
+      call check(error, stats%napply == 2 .and. all(stats%niteration > 0) .and. all(stats%nfallback == 0) .and. &
+         & all(stats%nproduct == stats%niteration + 3*stats%nsolve), "missing double residual checks on either lattice")
+      if (allocated(error)) return
+      ref_stats = reference%statistics()
+      call check(error, all(ref_stats%nproduct == ref_stats%niteration + 2*ref_stats%nsolve), &
+         & "Double GMRES should reuse the initial residual during verification")
+   end subroutine parallel_cartesian
 
 end module test_moz_3d_preconditioner

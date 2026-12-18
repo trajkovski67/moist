@@ -58,6 +58,7 @@ contains
                   new_unittest("forward_matches_analytic_ft", test_forward_analytic), &
                   new_unittest("convolution_matches_analytic", test_convolution), &
                   new_unittest("type12_matches_type3", test_type12_vs_type3_molecular), &
+                  new_unittest("packed_real_batches", test_packed_real_batches), &
                   new_unittest("upsampling_factors", test_upsampling_factors), &
                   new_unittest("ft_lj_coulomb_nufft_vs_fft", test_ft_lj_coulomb) &
                   ]
@@ -235,6 +236,7 @@ contains
       type(mctc_error_type), allocatable :: merr
       real(wp), allocatable :: f(:, :), g(:, :), expected_r(:)
       complex(wp), allocatable :: fk(:, :), expected_k(:)
+      real(wp), parameter :: product_tol(4) = [0.0_wp, 1.0e-6_wp, 1.0e-4_wp, 1.0e-3_wp]
       real(wp), parameter :: factors(4) = [0.0_wp, 1.25_wp, 1.5_wp, 2.0_wp]
       real(wp), parameter :: tol = 1.0e-6_wp
       real(wp) :: phase, strength, scale
@@ -270,6 +272,7 @@ contains
          end do
          do route = 1, 2
             call new_molecular_grid_trafo(trafo, mg, use_type12=route == 1)
+            trafo%jvp_tol = product_tol(variant)
             call trafo%prepare(1, merr)
             if (allocated(merr)) then
                call test_failed(error, merr%message)
@@ -282,12 +285,35 @@ contains
             call check(error, maxval(abs(fk(:, 1) - expected_k)) <= 10.0_wp*tol*strength, &
                & "Forward NUFFT with configured upsampling differs from the discrete sum")
             if (allocated(error)) return
+            call check(error, trafo%relaxed_jvp .eqv. (route == 1 .and. product_tol(variant) > tol), &
+               & "Only a looser type 1/2 product should prepare a relaxed plan")
+            if (allocated(error)) return
+            f = 0.0_wp
+            f(ip, 1) = 1.0_wp
+            call trafo%fft_r2k_jvp(f, fk, merr)
+            if (allocated(merr)) then
+               call test_failed(error, merr%message)
+               return
+            end if
+            call check(error, maxval(abs(fk(:, 1) - expected_k)) <= &
+               & 10.0_wp*merge(product_tol(variant), tol, trafo%relaxed_jvp)*strength, "JVP forward plan accuracy")
+            if (allocated(error)) return
             fk = cmplx(0.0_wp, 0.0_wp, wp)
             fk(ik, 1) = cmplx(1.0_wp, 0.0_wp, wp)
             call backward(error, trafo, fk, g)
             if (allocated(error)) return
             call check(error, maxval(abs(g(:, 1) - expected_r)) <= 10.0_wp*tol*scale, &
                & "Backward NUFFT with configured upsampling differs from the discrete sum")
+            if (allocated(error)) return
+            fk = cmplx(0.0_wp, 0.0_wp, wp)
+            fk(ik, 1) = cmplx(1.0_wp, 0.0_wp, wp)
+            call trafo%fft_k2r_jvp(fk, g, merr)
+            if (allocated(merr)) then
+               call test_failed(error, merr%message)
+               return
+            end if
+            call check(error, maxval(abs(g(:, 1) - expected_r)) <= &
+               & 10.0_wp*merge(product_tol(variant), tol, trafo%relaxed_jvp)*scale, "JVP backward plan accuracy")
             if (allocated(error)) return
             call trafo%destroy()
          end do
@@ -609,6 +635,204 @@ contains
          & "type-2 backward disagrees with type-3 beyond the NUFFT tolerance", error)
       call mg%destroy()
    end subroutine test_type12_vs_type3_molecular
+
+   !> Compare both fused single-precision operations against double on the same grid
+   !>
+   !> @param[in] mg      Probe grid
+   !> @param[in] nv      Number of real fields, including any unpaired last field
+   !> @param[out] error  Test failure
+   subroutine check_single_batch(mg, nv, error)
+      use, intrinsic :: iso_fortran_env, only: sp => real32
+      !> Probe grid
+      type(moist_math_grid_3d_molecular_type), target, intent(in) :: mg
+      !> Number of fields
+      integer, intent(in) :: nv
+      !> Error handling
+      type(error_type), allocatable, intent(out) :: error
+      type(moist_math_grid_3d_molecular_trafo_type) :: t
+      type(mctc_error_type), allocatable :: err
+      real(wp), allocatable :: r(:, :)
+      complex(wp), allocatable :: f(:, :)
+      real(sp), allocatable :: x(:, :), dc(:, :), y(:, :)
+      complex(sp), allocatable :: z(:, :)
+      integer :: i, j
+      logical :: ok
+
+      call new_molecular_grid_trafo(t, mg, nufft_tol=1.0e-7_wp)
+      call t%prepare(nv, err)
+      if (allocated(err)) then
+         call test_failed(error, err%message)
+         return
+      end if
+      allocate (x(mg%ngrid, nv), dc(mg%ngrid, nv), y(mg%ngrid, nv), r(mg%ngrid, nv))
+      allocate (f(mg%npts_k, nv), z(mg%npts_k, nv))
+      do j = 1, nv
+         do i = 1, mg%ngrid
+            x(i, j) = sin(0.13_sp*i + j)
+            dc(i, j) = cos(0.17_sp*i*j)
+         end do
+      end do
+      r = real(x, wp)*real(dc, wp)
+      call forward(error, t, r, f)
+      if (allocated(error)) return
+      call t%fft_r2k_sp(dc, x, z, .false., ok)
+      call check(error, ok, more="single forward transform unavailable")
+      if (allocated(error)) return
+      call check(error, all(abs(z - f) <= 5.0e-5_wp*maxval(abs(f))), more="single forward packing")
+      if (allocated(error)) return
+
+      ! Arbitrary complex input exercises the padded Nyquist faces, including odd widths.
+      do j = 1, nv
+         do i = 1, mg%npts_k
+            z(i, j) = cmplx(sin(0.11_sp*i*j), cos(0.15_sp*i + j), sp)
+         end do
+      end do
+      f = z
+      call backward(error, t, f, r)
+      if (allocated(error)) return
+      call t%fft_k2r_sp(z, x, y, .false., ok)
+      call check(error, ok, more="single backward transform unavailable")
+      if (allocated(error)) return
+      call check(error, all(abs(y - (x - r)) <= 5.0e-5_wp*maxval(abs(r))), more="single backward packing")
+      if (allocated(error)) return
+
+      call t%prepare(1, err)
+      if (allocated(err)) then
+         call test_failed(error, err%message)
+         return
+      end if
+      call check(error, .not. t%supports_jvp_sp(), more="reprepared single channel still reports packed support")
+      call t%destroy()
+   end subroutine check_single_batch
+
+   !> A disabled or tighter JVP tolerance must select the ordinary FP32 plan in both directions.
+   !>
+   !> @param[in] mg      Single-threaded grid for exact comparisons
+   !> @param[in] field   Real test fields (ngrid, nv)
+   !> @param[out] error  Test failure
+   subroutine check_single_relaxation(mg, field, error)
+      use, intrinsic :: iso_fortran_env, only: sp => real32
+      !> Probe grid
+      type(moist_math_grid_3d_molecular_type), target, intent(in) :: mg
+      !> Real inputs
+      real(wp), intent(in) :: field(:, :)
+      !> Error handling
+      type(error_type), allocatable, intent(out) :: error
+      type(moist_math_grid_3d_molecular_trafo_type) :: t
+      type(mctc_error_type), allocatable :: err
+      real(wp), parameter :: tolerances(*) = [0.0_wp, 1.0e-6_wp]
+      real(sp), allocatable :: x(:, :), y(:, :), y_ref(:, :)
+      complex(sp), allocatable :: z(:, :), z_ref(:, :)
+      integer :: i, nv
+      logical :: ok
+
+      nv = size(field, 2)
+      x = real(field, sp)
+      allocate (y, y_ref, mold=x)
+      allocate (z(mg%npts_k, nv), z_ref(mg%npts_k, nv))
+      call new_molecular_grid_trafo(t, mg, nufft_tol=1.0e-3_wp)
+      do i = 1, size(tolerances)
+         t%jvp_tol = tolerances(i)
+         call t%prepare(nv, err)
+         if (allocated(err)) then
+            call test_failed(error, err%message)
+            return
+         end if
+         call t%fft_r2k_sp(x, x, z, .true., ok)
+         if (ok) call t%fft_r2k_sp(x, x, z_ref, .false., ok)
+         call check(error, ok, more="FP32 forward plan unavailable")
+         if (allocated(error)) return
+         call check(error, all(z == z_ref), more="ineligible relaxation changed the FP32 forward transform")
+         if (allocated(error)) return
+         call t%fft_k2r_sp(z, x, y, .true., ok)
+         if (ok) call t%fft_k2r_sp(z, x, y_ref, .false., ok)
+         call check(error, ok, more="FP32 backward plan unavailable")
+         if (allocated(error)) return
+         call check(error, all(y == y_ref), more="ineligible relaxation changed the FP32 backward transform")
+         if (allocated(error)) return
+      end do
+      call t%destroy()
+   end subroutine check_single_relaxation
+
+   !> Check 2-for-1 real packing across even/odd batch widths and non-Hermitian Nyquist modes
+   subroutine test_packed_real_batches(error)
+      !> Error handling
+      type(error_type), allocatable, intent(out) :: error
+
+      type(structure_type) :: mol
+      type(moist_math_grid_3d_molecular_type), target :: mg
+      type(moist_math_grid_3d_molecular_trafo_type) :: t12, t3
+      type(mctc_error_type), allocatable :: merr
+      type(moist_math_grid_atomic_recipe_type) :: recipe
+      type(moist_math_grid_atomic_recipe_override_type), allocatable :: overrides(:)
+      real(wp), allocatable :: g12(:, :), g3(:, :)
+      complex(wp), allocatable :: fin(:, :), work(:, :)
+      real(wp) :: scale_b
+      integer :: i, iv, nv
+      integer, parameter :: widths(3) = [2, 3, 4]
+
+      call probe_structure(mol)
+      call get_uniform_recipe(recipe, overrides, 10, 26, merr, rmax=6.0_wp)
+      if (.not. allocated(merr)) call new_molecular_point_grid(mg, merr, recipe=recipe, overrides=overrides, &
+                                                               reciprocal=.false.)
+      if (.not. allocated(merr)) call mg%update(mol, merr)
+      if (.not. allocated(merr)) call molecular_grid_set_kgrid(mg, 1.0_wp, merr)
+      if (allocated(merr)) then
+         call test_failed(error, merr%message)
+         call mg%destroy()
+         return
+      end if
+      mg%nthreads = 4
+
+      do i = 1, size(widths)
+         nv = widths(i)
+         call compare_transform_routes(mg, nv, "packed type-1 forward disagrees with type-3", &
+            & "packed type-2 backward disagrees with type-3", error)
+         if (.not. allocated(error)) call check_single_batch(mg, nv, error)
+         if (allocated(error)) then
+            call mg%destroy()
+            return
+         end if
+      end do
+
+      ! Also verify arbitrary non-Hermitian complex k-space inputs (including Nyquist faces/corners)
+      nv = 3
+      call new_molecular_grid_trafo(t12, mg, use_type12=.true.)
+      call t12%prepare(nv, merr)
+      if (.not. allocated(merr)) then
+         call new_molecular_grid_trafo(t3, mg, use_type12=.false.)
+         call t3%prepare(nv, merr)
+      end if
+      if (allocated(merr)) then
+         call test_failed(error, merr%message)
+         call t12%destroy()
+         call t3%destroy()
+         call mg%destroy()
+         return
+      end if
+      allocate (fin(mg%npts_k, nv), work(mg%npts_k, nv), g12(mg%ngrid, nv), g3(mg%ngrid, nv))
+      do iv = 1, nv
+         do i = 1, mg%npts_k
+            fin(i, iv) = cmplx(cos(0.17_wp*i + 0.5_wp*iv), sin(0.23_wp*i*iv - 0.3_wp), wp)
+         end do
+      end do
+      ! Emphasize corner/Nyquist indices (index 1 is ax=ay=az=0)
+      fin(1, :) = [cmplx(1.7_wp, -2.3_wp, wp), cmplx(-0.9_wp, 3.1_wp, wp), cmplx(2.2_wp, 1.4_wp, wp)]
+      work = fin
+      call backward(error, t12, work, g12)
+      work = fin
+      if (.not. allocated(error)) call backward(error, t3, work, g3)
+      if (.not. allocated(error)) then
+         scale_b = maxval(abs(g3))
+         call check(error, maxval(abs(g12 - g3)) <= route_agreement_tol*scale_b, &
+            & "packed non-Hermitian backward NUFFT disagrees with type-3")
+      end if
+      call t12%destroy()
+      call t3%destroy()
+      mg%nthreads = 1
+      if (.not. allocated(error)) call check_single_relaxation(mg, g12, error)
+      call mg%destroy()
+   end subroutine test_packed_real_batches
 
    !> Lennard-Jones + screened-Coulomb (Yukawa) field at `r`, summed over sources
    !>

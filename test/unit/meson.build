@@ -169,13 +169,14 @@ test_selected = {
     'copy_points', 'copy_duplicates', 'copy_mixed', 'copy_tolerance',
     'points_molecular', 'points_affine', 'points_refinement', 'points_uncovered',
     'points_threads', 'points_check_only', 'points_duplicates', 'points_extrapolation',
-    'deposit_constants', 'deposit_linear', 'deposit_adjoint', 'deposit_empty',
+    'deposit_constants', 'deposit_linear', 'deposit_adjoint', 'deposit_three', 'deposit_empty',
     'deposit_nan_weight', 'deposit_zero_weight', 'deposit_negative_weight', 'deposit_small_box',
     'deposit_zero_cells', 'deposit_zero_side', 'deposit_other_points', 'deposit_threads',
   ],
   'moz_1d_gradient': ['intramolecular', 'equation_geometry', 'problem_geometry', 'gradient_fixed', 'gradient_host',
     'gradient_drism_fixed', 'gradient_drism_host'],
   'moz_3d_response': ['equation_cartesian', 'equation_molecular', 'tables_cartesian', 'tables_molecular', 'tables_weighted_cartesian', 'tables_weighted_molecular',
+    'single_cycle_reuse',
     'scf_tables_cartesian', 'scf_tables_molecular', 'scf_fallback', 'scf_host', 'cold_guesses',
     'host_charges', 'host_field', 'host_field_dipoles', 'host_field_quadrupoles', 'fixed_terms', 'geometry_cartesian', 'geometry_molecular',
     'gradient_cartesian', 'gradient_charges', 'gradient_molecular', 'gradient_ec', 'gradient_ec_dipoles', 'gradient_ec_quadrupoles',
@@ -205,7 +206,7 @@ test_selected = {
     'new_file_distinct', 'new_file_refused', 'replace', 'exclusive_collision', 'concurrent_claims',
     'replace_missing_target', 'replace_failed', 'replace_missing_directory', 'replace_preserves_other_files',
   ],
-  'moz_3d_preconditioner': ['krylov_dense', 'krylov_flexible', 'krylov_bounded', 'krylov_identity', 'krylov_breakdown', 'krylov_rejected', 'dense_direct', 'dense_nested', 'identity_derivative', 'unseen_modes', 'fallback', 'size_cap',
+  'moz_3d_preconditioner': ['krylov_dense', 'krylov_flexible', 'krylov_bounded', 'krylov_identity', 'krylov_breakdown', 'krylov_rejected', 'krylov_subnormal', 'dense_direct', 'dense_nested', 'direct_2to1_cartesian', 'identity_derivative', 'unseen_modes', 'fallback', 'size_cap',
     'refused_odd_cells', 'refused_coarse_size', 'refused_inner_steps', 'refused_inner_rtol', 'refused_negative_weight', 'refused_no_modes', 'refused_unbuilt_grid'],
   'moz_3d_guess': ['guess_full', 'guess_partial', 'guess_rejected', 'guess_failed_warm', 'ramp_switch_end'],
   'moz_checkpoint': [
@@ -337,7 +338,7 @@ test_selected = {
     'adjoint_workspace_recovery',
     'jfnk_nonlinear',
     'jfnk_preconditioner',
-    'jfnk_flexible', 'jfnk_flexible_not_ready',
+    'jfnk_flexible', 'jfnk_single_retry', 'jfnk_single_workspace', 'jfnk_single_kernels', 'jfnk_flexible_not_ready',
     'jfnk_flexible_rank',
     'jfnk_flexible_restart',
     'adjoint_flexible',
@@ -432,3 +433,20 @@ foreach t : tests
     )
   endforeach
 endforeach
+
+# ducc0 reads its thread environment once. Exercise the fallback in a fresh process.
+nested_env = environment()
+nested_env.set('MOIST_SOURCE_ROOT', meson.project_source_root())
+nested_env.set('MKL_NUM_THREADS', '1')
+nested_env.set('OPENBLAS_NUM_THREADS', '1')
+nested_env.set('OMP_NUM_THREADS', '4,2')
+if meson.version().version_compare('>=1.4.0')
+  nested_env.unset('DUCC0_NUM_THREADS')
+endif
+test(
+  'math_grid_3d_nufft_nested_threads',
+  tester,
+  args: ['math_grid_3d_nufft', 'packed_real_batches'],
+  env: nested_env,
+  timeout: 900,
+)

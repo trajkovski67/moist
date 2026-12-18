@@ -367,8 +367,10 @@ module moist_model_moz_solver_jfnk
       !> @param[out]   feasible      Whether every product was usable
       !> @param[out]   error         Error handle
       !> @param[out]   gmres_iters   Arnoldi iterations
+      !> @param[out]   slope_out     Slope -F^T (J delta) for the active Krylov operator
+      !> @param[out]   has_slope     Whether `slope_out` was computed directly from the Krylov solve
       module subroutine fgmres_linear_solve(self, residual_cb, gamma_curr, f_curr, rhs_flat, delta_flat, &
-                                            eta, feasible, error, gmres_iters)
+                                            eta, feasible, error, gmres_iters, slope_out, has_slope)
          implicit none(type, external)
          !> Solver (workspace)
          class(moist_model_moz_solver_jfnk_type), intent(inout) :: self
@@ -390,6 +392,10 @@ module moist_model_moz_solver_jfnk
          type(error_type), allocatable, intent(out) :: error
          !> Arnoldi iterations
          integer, intent(out), optional :: gmres_iters
+         !> Slope -F^T (J delta) for the active Krylov operator
+         real(wp), intent(out), optional :: slope_out
+         !> Whether `slope_out` was computed directly from the Krylov solve
+         logical, intent(out), optional :: has_slope
       end subroutine fgmres_linear_solve
 
       !> Deflate a residual in place, vec := (I - J Q) vec
@@ -973,11 +979,14 @@ contains
    !>
    !> @param[inout] self Solver workspace
    !> @param[in] gamma_mold Field defining the (npts, npair) shape
-   subroutine jfnk_ensure_workspace(self, gamma_mold)
+   !> @param[in] defer_basis Defer FP64 basis allocation until the inner solver is selected
+   subroutine jfnk_ensure_workspace(self, gamma_mold, defer_basis)
       !> Solver workspace
       class(moist_model_moz_solver_jfnk_type), intent(inout) :: self
       !> Field shape
       real(wp), intent(in) :: gamma_mold(:, :)
+      !> Defer FP64 basis allocation until the inner solver is selected
+      logical, optional, intent(in) :: defer_basis
 
       !> Field shape, flat length and restart dimension
       integer :: npts, npair, nflat, m
@@ -997,7 +1006,7 @@ contains
       nthreads = merge(self%team_size(), 1, nflat >= parallel_vector_size)
 
       if (.not. allocated(self%workspace)) allocate (self%workspace)
-      reallocated = self%workspace%ensure(npts, npair, m, kmax, nthreads)
+      reallocated = self%workspace%ensure(npts, npair, m, kmax, nthreads, defer_basis)
       ! Drop an invalidated or oversized active basis
       if (reallocated .or. self%nrecycled > kmax) self%nrecycled = 0
    end subroutine jfnk_ensure_workspace

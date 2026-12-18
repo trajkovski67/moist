@@ -39,13 +39,6 @@
 #include <initializer_list>
 #include <new>
 #include <functional>
-#include <utility>
-#include <mutex>
-#include <condition_variable>
-#include <deque>
-#ifdef _OPENMP
-#include <omp.h>
-#endif
 
 // fft.h declares the transforms and re-exports them into namespace ducc0;
 // fftnd_impl.h carries their definitions. Including the implementation header
@@ -58,6 +51,7 @@
 // compiles or includes explicitly dual-licensed.
 #include "ducc0/fft/fft.h"
 #include "ducc0/fft/fftnd_impl.h"
+#include "ducc0_omp_pool.hpp"
 
 namespace {
 
@@ -67,57 +61,6 @@ using ducc0::vfmav;
 // shape_t / stride_t are members of fmav_info, not free names in ducc0.
 using shape_t = ducc0::fmav_info::shape_t;
 using stride_t = ducc0::fmav_info::stride_t;
-
-#ifdef _OPENMP
-//! Adapt ducc0 work submission to the existing OpenMP runtime. This avoids a
-//! second pool inheriting the invoking thread's single-core affinity mask.
-class OmpPool final : public ducc0::detail_threading::thread_pool
-{
-   std::size_t count_;
-   std::mutex mutex_;
-   std::condition_variable ready_;
-   std::deque<std::function<void()>> queue_;
-   bool stopped_ = false;
-public:
-   explicit OmpPool(std::size_t count) : count_(count) {}
-   void set_count(std::size_t count) { count_ = count; }
-   std::size_t nthreads() const override { return count_; }
-   std::size_t adjust_nthreads(std::size_t requested) const override
-   { return requested == 0 ? count_ : std::min(count_, requested); }
-   void submit(std::function<void()> work) override
-   {
-      {
-         std::lock_guard<std::mutex> lock(mutex_);
-         queue_.push_back(std::move(work));
-      }
-      ready_.notify_one();
-   }
-   //! Workers must execute submissions immediately: ducc0 waits on its own
-   //! condition variable, which is not an OpenMP task scheduling point.
-   void work_loop()
-   {
-      for (;;) {
-         std::function<void()> work;
-         {
-            std::unique_lock<std::mutex> lock(mutex_);
-            ready_.wait(lock, [&] { return stopped_ || !queue_.empty(); });
-            if (queue_.empty()) return;
-            work = std::move(queue_.front());
-            queue_.pop_front();
-         }
-         work();
-      }
-   }
-   void stop()
-   {
-      {
-         std::lock_guard<std::mutex> lock(mutex_);
-         stopped_ = true;
-      }
-      ready_.notify_all();
-   }
-};
-#endif
 
 //! Status codes returned by every `extern "C"` entry point below.
 enum status_code : int { status_ok = 0, status_error = 1, status_bad_alloc = 2 };
@@ -145,38 +88,15 @@ inline bool any_negative(std::initializer_list<int> extents) noexcept
 //! Returns a status code; no exception escapes this function, threaded or not.
 template<class Transform> int with_fft_threads(int nthreads, Transform transform)
 {
-#ifdef _OPENMP
-   if (nthreads > 1 && !omp_in_parallel()) {
-      std::exception_ptr failure;
-      OmpPool pool(nthreads);
-#pragma omp parallel num_threads(nthreads) shared(failure, pool)
-      {
-#pragma omp single
-         { pool.set_count(omp_get_num_threads()); }
-         if (omp_get_thread_num() == 0) {
-            ducc0::ScopedUseThreadPool guard(pool);
-            try { transform(pool.nthreads()); }
-            catch (...) { failure = std::current_exception(); }
-            pool.stop();
-         } else {
-            pool.work_loop();
-         }
-      }
-      if (failure) {
-         try { std::rethrow_exception(failure); }
-         catch (...) { return status_from_exception(); }
-      }
-      return status_ok;
-   }
-#else
-   (void)nthreads;
-#endif
    try {
-      transform(1);
+      const std::size_t req = nthreads > 1 ? static_cast<std::size_t>(nthreads) : std::size_t{1};
+      moist_fft::with_omp_ducc0_pool(req, [&](std::size_t nt) {
+         transform(static_cast<int>(nt));
+      });
+      return status_ok;
    } catch (...) {
       return status_from_exception();
    }
-   return status_ok;
 }
 
 //! Row-major strides for a rank-3 array of extents (n0, n1, n2).
@@ -204,6 +124,32 @@ void c2c_pass(int m0, int m1, int m2, int s0, int s1, const double *in,
    cfmav<cplx> mi(reinterpret_cast<const cplx *>(in), shape, str);
    vfmav<cplx> mo(reinterpret_cast<cplx *>(out), shape, str);
    ducc0::c2c(mi, mo, shape_t{static_cast<std::size_t>(axis)}, forward != 0, fct, 1);
+}
+
+template<typename RealT>
+int batch_r2c_3d(int n0, int n1, int n2, int nb, const RealT *in, RealT *out,
+                 RealT fct, int nthreads)
+{
+   if (any_negative({n0, n1, n2, nb})) return status_error;
+   const std::size_t z = n0, y = n1, x = n2, b = nb, h = x / 2 + 1;
+   return with_fft_threads(nthreads, [&](std::size_t nt) {
+      cfmav<RealT> mi(in, shape_t{b, z, y, x});
+      vfmav<std::complex<RealT>> mo(reinterpret_cast<std::complex<RealT> *>(out), shape_t{b, z, y, h});
+      ducc0::r2c(mi, mo, shape_t{1, 2, 3}, true, fct, nt);
+   });
+}
+
+template<typename RealT>
+int batch_c2r_3d(int n0, int n1, int n2, int nb, RealT *in, RealT *out,
+                 RealT fct, int nthreads)
+{
+   if (any_negative({n0, n1, n2, nb})) return status_error;
+   const std::size_t z = n0, y = n1, x = n2, b = nb, h = x / 2 + 1;
+   return with_fft_threads(nthreads, [&](std::size_t nt) {
+      vfmav<std::complex<RealT>> mi(reinterpret_cast<std::complex<RealT> *>(in), shape_t{b, z, y, h});
+      vfmav<RealT> mo(out, shape_t{b, z, y, x});
+      ducc0::c2r_mut(mi, mo, shape_t{1, 2, 3}, false, fct, nt);
+   });
 }
 
 } // namespace
@@ -328,13 +274,7 @@ int moist_fft_c2r_3d(int n0, int n1, int n2, double *in, double *out,
 int moist_fft_r2c_3d_batch(int n0, int n1, int n2, int nb, const double *in,
                            double *out, double fct, int nthreads)
 {
-   if (any_negative({n0, n1, n2, nb})) return status_error;
-   const std::size_t z=n0, y=n1, x=n2, b=nb, h=x/2+1;
-   return with_fft_threads(nthreads, [&](std::size_t nt) {
-      cfmav<double> mi(in, shape_t{b,z,y,x});
-      vfmav<cplx> mo(reinterpret_cast<cplx *>(out), shape_t{b,z,y,h});
-      ducc0::r2c(mi, mo, shape_t{1,2,3}, true, fct, nt);
-   });
+   return batch_r2c_3d<double>(n0, n1, n2, nb, in, out, fct, nthreads);
 }
 
 //! Inverse batched transform; the input is destroyed (see `moist_fft_c2r_3d`)
@@ -343,13 +283,23 @@ int moist_fft_r2c_3d_batch(int n0, int n1, int n2, int nb, const double *in,
 int moist_fft_c2r_3d_batch(int n0, int n1, int n2, int nb, double *in,
                            double *out, double fct, int nthreads)
 {
-   if (any_negative({n0, n1, n2, nb})) return status_error;
-   const std::size_t z=n0, y=n1, x=n2, b=nb, h=x/2+1;
-   return with_fft_threads(nthreads, [&](std::size_t nt) {
-      vfmav<cplx> mi(reinterpret_cast<cplx *>(in), shape_t{b,z,y,h});
-      vfmav<double> mo(out, shape_t{b,z,y,x});
-      ducc0::c2r_mut(mi, mo, shape_t{1,2,3}, false, fct, nt);
-   });
+   return batch_c2r_3d<double>(n0, n1, n2, nb, in, out, fct, nthreads);
+}
+
+//! Single-precision batched 3D real-to-complex transform (for inner preconditioner lattices).
+//! @return status  Zero on success, nonzero on a negative extent or if the backend failed
+int moist_fft_r2c_3d_batch_f32(int n0, int n1, int n2, int nb, const float *in,
+                               float *out, float fct, int nthreads)
+{
+   return batch_r2c_3d<float>(n0, n1, n2, nb, in, out, fct, nthreads);
+}
+
+//! Single-precision batched 3D complex-to-real transform; destroys input.
+//! @return status  Zero on success, nonzero on a negative extent or if the backend failed
+int moist_fft_c2r_3d_batch_f32(int n0, int n1, int n2, int nb, float *in,
+                               float *out, float fct, int nthreads)
+{
+   return batch_c2r_3d<float>(n0, n1, n2, nb, in, out, fct, nthreads);
 }
 
 //! Batched unnormalised DST-IV over `nbatch` columns of length `npts`.
